@@ -1,0 +1,51 @@
+{
+  "1": {
+    "class_type": "VHS_LoadVideo",
+    "inputs": {
+      "video": "clip.mp4",
+      "force_rate": 0,
+      "custom_width": 0,
+      "custom_height": 0,
+      "frame_load_cap": 0,
+      "skip_first_frames": 0,
+      "select_every_nth": 1,
+      "format": "None"
+    },
+    "_meta": {
+      "title": "Video in"
+    }
+  },
+  "2": {
+    "class_type": "FILM VFI",
+    "inputs": {
+      "frames": [
+        "1",
+        0
+      ],
+      "ckpt_name": "film_net_fp32.pt",
+      "clear_cache_after_n_frames": 4,
+      "multiplier": 2
+    },
+    "_meta": {
+      "title": "FILM VFI (interpolation)"
+    }
+  },
+  "3": {
+    "class_type": "VHS_VideoCombine",
+    "inputs": {
+      "images": [
+        "2",
+        0
+      ],
+      "frame_rate": 48.0,
+      "loop_count": 0,
+      "filename_prefix": "film_fps",
+      "format": "video/h264-mp4",
+      "pingpong": false,
+      "save_output": true
+    },
+    "_meta": {
+      "title": "Encode interpolated video"
+    }
+  }
+}

@@ -1,0 +1,2787 @@
+import argparse
+import io
+import json
+import os
+import subprocess
+import sys
+
+import pytest
+
+REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, REPO)
+import join_clips as jc
+
+
+def _run_cli(args, env_overrides=None, stdin_text=None):
+    env = os.environ.copy()
+    if env_overrides:
+        env.update(env_overrides)
+    return subprocess.run(
+        [sys.executable, os.path.join(REPO, "join_clips.py")] + args,
+        capture_output=True,
+        text=True,
+        input=stdin_text,
+        env=env,
+    )
+
+
+def _make_clip(path, color, frames=20, w=320, h=180, fps=24):
+    dur = frames / float(fps)
+    subprocess.run(
+        [
+            "ffmpeg", "-y", "-v", "error",
+            "-f", "lavfi", "-i", f"color=c={color}:s={w}x{h}:r={fps}:d={dur:.4f}",
+            "-f", "lavfi", "-i", f"sine=frequency=440:duration={dur:.4f}",
+            "-c:v", "libx264", "-crf", "18", "-pix_fmt", "yuv420p",
+            "-c:a", "aac", "-shortest", path,
+        ],
+        check=True,
+    )
+
+
+def test_bilingual_help_locale_and_lang_flag():
+    r_en = _run_cli(["--help"], env_overrides={"LC_ALL": "en_US.UTF-8", "LANG": "en_US.UTF-8"})
+    assert r_en.returncode == 0
+    assert "Smart video joining" in r_en.stdout
+    assert "SUBCOMMANDS (subcommand 'join' is optional)" in r_en.stdout
+
+    r_ru = _run_cli(["--help"], env_overrides={"LC_ALL": "ru_RU.UTF-8", "LANG": "ru_RU.UTF-8"})
+    assert r_ru.returncode == 0
+    assert "Умная склейка цепочки видеороликов" in r_ru.stdout
+    assert "ПОДКОМАНДЫ (слово 'join' можно опускать)" in r_ru.stdout
+
+    # Explicit --lang overrides terminal locale
+    r_ov_ru = _run_cli(["--lang", "ru", "join", "--help"], env_overrides={"LC_ALL": "en_US.UTF-8", "LANG": "en_US.UTF-8"})
+    assert r_ov_ru.returncode == 0
+    assert "Интерактивный режим вопрос-ответ" in r_ov_ru.stdout
+    assert "Писать JSON-отчёт только по требованию" in r_ov_ru.stdout
+
+    r_ov_en = _run_cli(["--lang", "en", "join", "--help"], env_overrides={"LC_ALL": "ru_RU.UTF-8", "LANG": "ru_RU.UTF-8"})
+    assert r_ov_en.returncode == 0
+    assert "Interactive Q&A per seam" in r_ov_en.stdout
+    assert "Write JSON report only on demand" in r_ov_en.stdout
+
+
+def test_report_written_only_with_log(tmp_path):
+    c1 = str(tmp_path / "clip_01.mp4")
+    c2 = str(tmp_path / "clip_02.mp4")
+    _make_clip(c1, "red", frames=24)
+    _make_clip(c2, "blue", frames=24)
+
+    # 1. Default join -> NO .report.json clutter
+    out1 = str(tmp_path / "out_nolog.mp4")
+    r1 = _run_cli(["join", "--input", c1, c2, "--out", out1, "--mode", "auto"])
+    assert r1.returncode == 0, r1.stderr
+    assert os.path.exists(out1)
+    assert not os.path.exists(str(tmp_path / "out_nolog.report.json"))
+
+    # 2. join --log (no path) -> writes <out>.report.json
+    out2 = str(tmp_path / "out_withlog.mp4")
+    r2 = _run_cli(["join", "--input", c1, c2, "--out", out2, "--mode", "auto", "--log"])
+    assert r2.returncode == 0, r2.stderr
+    rep2 = str(tmp_path / "out_withlog.report.json")
+    assert os.path.exists(rep2)
+    data = json.load(open(rep2, encoding="utf-8"))
+    assert data["seams"][0]["from"] == "clip_01.mp4"
+    assert data["seams"][0]["to"] == "clip_02.mp4"
+
+    # 3. join --log custom.json -> writes custom.json
+    out3 = str(tmp_path / "out_custom.mp4")
+    custom = str(tmp_path / "my_log.json")
+    r3 = _run_cli(["join", "--input", c1, c2, "--out", out3, "--log", custom])
+    assert r3.returncode == 0, r3.stderr
+    assert os.path.exists(custom)
+    assert not os.path.exists(str(tmp_path / "out_custom.report.json"))
+
+
+def test_auto_low_ssim_and_zone_budget(tmp_path):
+    args = argparse.Namespace(
+        seam_vfi="none", seam_mode="auto", seam_multiplier=None,
+        fade_ms=400, no_auto_morph=False, comfy_input=None,
+        seam_override=None, rife_k=24, user_workflow=None,
+    )
+    seams = [
+        {"index": 0, "from": "a.mp4", "to": "b.mp4", "class": "same_plan",
+         "psnr_db": 16.4, "zncc": 0.82, "ssim": 0.37, "dluma": 3.5},
+        {"index": 1, "from": "b.mp4", "to": "c.mp4", "class": "different",
+         "psnr_db": 10.0, "zncc": 0.10, "ssim": 0.15, "dluma": 10.0},
+    ]
+    jc.plan_seams(seams, args, 24.0, REPO)
+    assert seams[0]["action"] == "soft_fade"
+    assert seams[0]["zone"] == 10
+    assert seams[1]["action"] == "soft_fade"
+    assert seams[1]["zone"] == 15
+
+    # Short middle clip (18 frames) cannot hold 10 + 15 = 25 transition frames
+    keep = [(0, 48), (0, 18), (0, 48)]
+    jc.enforce_zone_budget(seams, keep)
+    assert seams[0]["zone"] + seams[1]["zone"] <= 17
+
+
+def test_keep_ranges_unmatched_exact():
+    seams = [
+        {"index": 0, "action": "drop_duplicate", "matched": False, "a_index": 19, "b_index": 0, "zone": 0},
+        {"index": 1, "action": "drop_duplicate", "matched": True, "a_index": 19, "b_index": 0, "zone": 0},
+    ]
+    keep = jc.keep_ranges(seams, [20, 20, 20])
+    # First seam was forced exact without match -> do NOT drop frame 0 of clip 1
+    assert keep[1] == (0, 20)
+    # Second seam matched -> drop frame 0 of clip 2
+    assert keep[2] == (1, 20)
+
+
+def test_manual_interactive_qa_flow(tmp_path):
+    c1 = str(tmp_path / "c1.mp4")
+    c2 = str(tmp_path / "c2.mp4")
+    c3 = str(tmp_path / "c3.mp4")
+    _make_clip(c1, "red", frames=30)
+    _make_clip(c2, "green", frames=30)
+    _make_clip(c3, "blue", frames=30)
+    out = str(tmp_path / "manual_out.mp4")
+
+    # Seam 1: accept auto ("a")
+    # Seam 2: fade ("3") -> custom ("4") -> enter "6" frames
+    stdin_script = "a\n3\n4\n6\n"
+    r = _run_cli(
+        ["join", "--input", c1, c2, c3, "--out", out, "--mode", "manual", "--lang", "en", "--log"],
+        stdin_text=stdin_script,
+    )
+    assert r.returncode == 0, r.stderr + r.stdout
+    assert "Interactive seam review" in r.stdout
+    assert 'Replay manual choices with: --seam-override "2:fade@250ms"' in r.stdout
+    rep = json.load(open(str(tmp_path / "manual_out.report.json"), encoding="utf-8"))
+    assert rep["seams"][0]["preset_source"] == "auto"
+    assert rep["seams"][1]["action"] == "soft_fade"
+    assert rep["seams"][1]["zone"] == 6
+    assert rep["seams"][1]["preset_source"] == "manual"
+
+
+def test_media_analyze_matches_target_resolution():
+    # Support both media/VideoA+VideoB subfolder layout and flat media/ layout
+    if not os.path.isdir(os.path.join(REPO, "media")):
+        pytest.skip("media/ fixtures not present")
+    va_dir = os.path.join(REPO, "media", "VideoA")
+    vb_dir = os.path.join(REPO, "media", "VideoB")
+    if os.path.isdir(va_dir) and os.path.isdir(vb_dir):
+        inputs = [
+            "--input",
+            os.path.join(va_dir, "VideoA_1.mp4"),
+            os.path.join(va_dir, "VideoA_2.mp4"),
+            os.path.join(vb_dir, "VideoB_1.mp4"),
+            os.path.join(vb_dir, "VideoB_2.mp4"),
+        ]
+    else:
+        inputs = ["--input-dir", os.path.join(REPO, "media")]
+    r = _run_cli(["analyze"] + inputs + ["--lang", "ru"])
+    assert r.returncode == 0, r.stderr
+    assert "при сборке берётся 720x1310" in r.stdout
+    # VideoB_1 -> VideoB_2 (low SSIM 0.377) should plan soft_fade instead of hard_cut
+    assert "VideoB_1.mp4 -> VideoB_2.mp4: класс same_plan" in r.stdout
+    assert "-> soft_fade" in r.stdout
+
+
+def test_morph_zero_hole_bridge_with_mock_comfy(tmp_path):
+    """Zero-hole morph regression: A and B keep ALL frames, bridge Z=M-1 is inserted."""
+    import socket
+    c1 = str(tmp_path / "c1.mp4")
+    c2 = str(tmp_path / "c2.mp4")
+    seam_vid = str(tmp_path / "seam_zone.mp4")
+    comfy_in = tmp_path / "comfy_in"
+    comfy_in.mkdir()
+    mock_work = tmp_path / "mock_work"
+    mock_work.mkdir()
+
+    # Build two visually distinct clips (red vs blue, 15 frames each @ 24fps)
+    _make_clip(c1, "red", frames=15, w=320, h=180, fps=24)
+    _make_clip(c2, "blue", frames=15, w=320, h=180, fps=24)
+    # Bridge clip returned by mock_comfy (yellow, 60 frames @ 24fps)
+    _make_clip(seam_vid, "yellow", frames=60, w=320, h=180, fps=24)
+
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+
+    proc = subprocess.Popen(
+        [
+            sys.executable, os.path.join(REPO, "mock_comfy.py"), str(port),
+            "--input-dir", str(comfy_in), "--seam-video", seam_vid,
+            "--work-dir", str(mock_work),
+        ],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    )
+    try:
+        import time, urllib.request
+        for _ in range(30):
+            try:
+                urllib.request.urlopen(f"http://127.0.0.1:{port}/object_info/FILM%20VFI", timeout=1)
+                break
+            except Exception:
+                time.sleep(0.1)
+
+        out = str(tmp_path / "morph_out.mp4")
+        r = _run_cli([
+            "join", "--input", c1, c2, "--out", out,
+            "--mode", "auto", "--seam-vfi", "film", "--seam-multiplier", "6",
+            "--comfy-url", f"http://127.0.0.1:{port}",
+            "--comfy-input", str(comfy_in), "--log",
+        ])
+        assert r.returncode == 0, r.stderr + r.stdout
+        rep = json.load(open(str(tmp_path / "morph_out.report.json"), encoding="utf-8"))
+        assert rep["seams"][0]["action"] == "morph"
+        assert rep["seams"][0]["zone"] == 5  # Z = M - 1 = 6 - 1
+        # Zero frames cut from c1 (15) or c2 (15) + 5 bridge frames = 35 frames
+        assert rep["output"]["frames"] == 35
+        # Audio duration stays locked to video duration (35 / 24 = 1.4583s)
+        vid_dur = 35.0 / 24.0
+        assert abs(rep["output"]["duration"] - vid_dur) < 0.06
+        # Audio inside the morph bridge (frames 15..20) must be a continuous crossfade, NOT silence
+        import numpy as np
+        raw = subprocess.run(
+            ["ffmpeg", "-v", "error", "-i", out, "-vn", "-ac", "1", "-ar", "48000", "-f", "f32le", "-"],
+            stdout=subprocess.PIPE, check=True,
+        ).stdout
+        pcm = np.frombuffer(raw, dtype=np.float32)
+        s0 = int((15 / 24.0) * 48000)
+        s1 = int((20 / 24.0) * 48000)
+        bridge_rms = float(np.sqrt(np.mean(pcm[s0:s1] ** 2)))
+        assert bridge_rms > 0.05, f"Morph bridge audio is silent (RMS={bridge_rms})"
+    finally:
+        proc.terminate()
+        proc.wait(timeout=5)
+
+
+def test_morph_does_not_consume_clip_budget():
+    """Morph inserts bridge frames; it must not consume short clip frame budget."""
+    seams = [
+        {"index": 0, "action": "soft_fade", "zone": 8},
+        {"index": 1, "action": "morph", "zone": 11, "multiplier": 12},
+    ]
+    # Middle clip only has 10 frames: 8 soft_fade frames fit (8 <= 9), morph consumes 0
+    keep = [(0, 30), (0, 10), (0, 30)]
+    jc.enforce_zone_budget(seams, keep)
+    assert seams[0]["zone"] == 8
+    assert seams[1]["action"] == "morph"
+    assert seams[1]["zone"] == 11
+
+
+def test_auto_same_plan_jump_detection_and_adaptive_morph(tmp_path):
+    """Auto separates smooth same_plan (hard_cut) from jump/twitch (mini-morph or soft_fade)."""
+    comfy_in = tmp_path / "comfy_in"
+    comfy_in.mkdir()
+
+    def _sample():
+        return [
+            # 0: smooth continuation -> hard_cut
+            {"index": 0, "from": "a.mp4", "to": "b.mp4", "class": "same_plan",
+             "psnr_db": 26.0, "zncc": 0.96, "ssim": 0.88, "dluma": 1.0,
+             "jump_ratio": 1.4, "ssim_drop": 0.04, "shift_dx": 0, "shift_dy": 0},
+            # 1: small camera twitch (VideoC-like) -> mini-morph M=3 (Z=2) or soft_fade 4f
+            {"index": 1, "from": "c1.mp4", "to": "c2.mp4", "class": "same_plan",
+             "psnr_db": 25.0, "zncc": 0.99, "ssim": 0.905, "dluma": 2.2,
+             "jump_ratio": 2.52, "ssim_drop": 0.032, "shift_dx": 0, "shift_dy": -1},
+            # 2: large motion jump (VideoA-like) -> mini-morph M=6 (Z=5) or soft_fade 10f
+            {"index": 2, "from": "a1.mp4", "to": "a2.mp4", "class": "same_plan",
+             "psnr_db": 20.5, "zncc": 0.89, "ssim": 0.67, "dluma": 2.8,
+             "jump_ratio": 10.24, "ssim_drop": 0.312, "shift_dx": 1, "shift_dy": 1},
+        ]
+
+    # Without ComfyUI -> hard_cut / 4f / 10f
+    s_no_comfy = _sample()
+    args_off = argparse.Namespace(
+        seam_vfi="none", seam_mode="auto", seam_multiplier=None,
+        fade_ms=400, no_auto_morph=False, comfy_input=None,
+        seam_override=None, rife_k=24, user_workflow=None,
+    )
+    jc.plan_seams(s_no_comfy, args_off, 24.0, REPO)
+    assert (s_no_comfy[0]["action"], s_no_comfy[0]["zone"]) == ("hard_cut", 0)
+    assert (s_no_comfy[1]["action"], s_no_comfy[1]["zone"]) == ("soft_fade", 4)
+    assert (s_no_comfy[2]["action"], s_no_comfy[2]["zone"]) == ("soft_fade", 10)
+
+    # With ComfyUI FILM -> hard_cut / morph M=3 (Z=2) / morph M=6 (Z=5)
+    s_comfy = _sample()
+    args_on = argparse.Namespace(
+        seam_vfi="film", seam_mode="auto", seam_multiplier=None,
+        fade_ms=400, no_auto_morph=False, comfy_input=str(comfy_in),
+        seam_override=None, rife_k=24, user_workflow=None,
+    )
+    jc.plan_seams(s_comfy, args_on, 24.0, REPO)
+    assert (s_comfy[0]["action"], s_comfy[0]["zone"]) == ("hard_cut", 0)
+    assert (s_comfy[1]["action"], s_comfy[1]["zone"], s_comfy[1].get("multiplier")) == ("morph", 2, 3)
+    assert (s_comfy[2]["action"], s_comfy[2]["zone"], s_comfy[2].get("multiplier")) == ("morph", 5, 6)
+
+
+def test_real_media_a_b_c_auto_adaptive_morph(tmp_path):
+    """If real VideoA/VideoB/VideoC exist, auto picks adaptive mini-morph (or soft_fade without ComfyUI)."""
+    vc_dir = os.path.join(REPO, "media", "VideoC")
+    va_dir = os.path.join(REPO, "media", "VideoA")
+    vb_dir = os.path.join(REPO, "media", "VideoB")
+    if not (os.path.isdir(va_dir) and os.path.isdir(vb_dir) and os.path.isdir(vc_dir)):
+        pytest.skip("VideoA/VideoB/VideoC media fixtures not present")
+
+    # Check analyze reports jump_ratio & soft_fade (no ComfyUI) on VideoA, VideoB, VideoC
+    for folder, min_zone in [(va_dir, 8), (vb_dir, 8), (vc_dir, 3)]:
+        rep_file = str(tmp_path / (os.path.basename(folder) + ".json"))
+        r = _run_cli(["analyze", "--input-dir", folder, "--log", rep_file, "--lang", "ru"])
+        assert r.returncode == 0, r.stderr
+        rep = json.load(open(rep_file, encoding="utf-8"))
+        s = rep["seams"][0]
+        assert s["jump_ratio"] is not None and s["jump_ratio"] >= 2.0
+        assert s["action"] == "soft_fade"
+        assert s["zone"] >= min_zone
+
+    # End-to-end join on VideoC (54 + 36 frames) with mock_comfy -> adaptive mini-morph M=3 (Z=2 -> 92 frames)
+    import socket, time, urllib.request
+    seam_vid = str(tmp_path / "seam_zone.mp4")
+    _make_clip(seam_vid, "yellow", frames=24, w=720, h=1280, fps=24)
+    comfy_in = tmp_path / "comfy_in"
+    comfy_in.mkdir()
+    mock_work = tmp_path / "mock_work"
+    mock_work.mkdir()
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+
+    proc = subprocess.Popen(
+        [
+            sys.executable, os.path.join(REPO, "mock_comfy.py"), str(port),
+            "--input-dir", str(comfy_in), "--seam-video", seam_vid,
+            "--work-dir", str(mock_work),
+        ],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    )
+    try:
+        for _ in range(30):
+            try:
+                urllib.request.urlopen(f"http://127.0.0.1:{port}/object_info/FILM%20VFI", timeout=1)
+                break
+            except Exception:
+                time.sleep(0.1)
+
+        out = str(tmp_path / "videoc_auto.mp4")
+        r = _run_cli([
+            "join", "--input-dir", vc_dir, "--out", out,
+            "--mode", "auto", "--seam-vfi", "film",
+            "--comfy-url", f"http://127.0.0.1:{port}",
+            "--comfy-input", str(comfy_in), "--log",
+        ])
+        assert r.returncode == 0, r.stderr + r.stdout
+        rep = json.load(open(str(tmp_path / "videoc_auto.report.json"), encoding="utf-8"))
+        assert rep["seams"][0]["action"] == "morph"
+        assert rep["seams"][0]["zone"] == 2
+        assert rep["seams"][0].get("multiplier") == 3
+        assert rep["output"]["frames"] == 92  # 54 + 36 + 2 bridge frames
+    finally:
+        proc.terminate()
+        proc.wait(timeout=5)
+
+
+def test_audio_crossfade_default_and_disable_flag(tmp_path):
+    """Audio crossfade is enabled by default in all modes and can be disabled with --no-audio-crossfade."""
+    import numpy as np
+    c1 = str(tmp_path / "c1.mp4")
+    c2 = str(tmp_path / "c2.mp4")
+    _make_clip(c1, "red", frames=30, fps=24)
+    _make_clip(c2, "blue", frames=30, fps=24)
+
+    def _seam_boundary_rms(video_path, boundary_s, window_s=0.008):
+        raw = subprocess.run(
+            ["ffmpeg", "-v", "error", "-i", video_path, "-vn", "-ac", "1", "-ar", "48000", "-f", "f32le", "-"],
+            stdout=subprocess.PIPE, check=True,
+        ).stdout
+        pcm = np.frombuffer(raw, dtype=np.float32)
+        mid = int(boundary_s * 48000)
+        w = int(window_s * 48000)
+        return float(np.sqrt(np.mean(pcm[max(mid - w, 0):min(mid + w, len(pcm))] ** 2)))
+
+    # 1. --mode cut (default audio crossfade ON -> dip_crossfade at 1.25s boundary)
+    out_cut_on = str(tmp_path / "cut_on.mp4")
+    r1 = _run_cli(["join", "--input", c1, c2, "--out", out_cut_on, "--mode", "cut", "--log"])
+    assert r1.returncode == 0, r1.stderr + r1.stdout
+    rep1 = json.load(open(str(tmp_path / "cut_on.report.json"), encoding="utf-8"))
+    assert rep1["audio_crossfade"] is True
+    assert rep1["seams"][0]["audio"] == "dip_crossfade"
+    # Boundary RMS around cut is attenuated by fade-out/fade-in (FFmpeg sine default RMS ~0.088)
+    rms_on = _seam_boundary_rms(out_cut_on, 30 / 24.0)
+    assert rms_on < 0.03, f"Expected dip crossfade at cut, got RMS={rms_on}"
+
+    # 2. --mode cut --no-audio-crossfade (audio crossfade OFF -> hard_cut)
+    out_cut_off = str(tmp_path / "cut_off.mp4")
+    r2 = _run_cli(["join", "--input", c1, c2, "--out", out_cut_off, "--mode", "cut", "--no-audio-crossfade", "--log"])
+    assert r2.returncode == 0, r2.stderr + r2.stdout
+    rep2 = json.load(open(str(tmp_path / "cut_off.report.json"), encoding="utf-8"))
+    assert rep2["audio_crossfade"] is False
+    assert rep2["seams"][0]["audio"] == "hard_cut"
+    rms_off = _seam_boundary_rms(out_cut_off, 30 / 24.0)
+    assert rms_off > 0.06 and rms_off > rms_on * 3.0
+
+    # 3. --mode xfade --no-audio-crossfade
+    out_xf_off = str(tmp_path / "xf_off.mp4")
+    r3 = _run_cli(["join", "--input", c1, c2, "--out", out_xf_off, "--mode", "xfade", "--no-audio-crossfade", "--log"])
+    assert r3.returncode == 0, r3.stderr + r3.stdout
+    rep3 = json.load(open(str(tmp_path / "xf_off.report.json"), encoding="utf-8"))
+    assert rep3["audio_crossfade"] is False
+    assert rep3["seams"][0]["audio"] == "hard_cut"
+
+
+def test_morph_no_audio_crossfade_flag(tmp_path):
+    """--no-audio-crossfade turns morph bridge audio back to silence when explicitly requested."""
+    import numpy as np, socket, time, urllib.request
+    c1 = str(tmp_path / "c1.mp4")
+    c2 = str(tmp_path / "c2.mp4")
+    seam_vid = str(tmp_path / "seam_zone.mp4")
+    _make_clip(c1, "red", frames=15, w=320, h=180, fps=24)
+    _make_clip(c2, "blue", frames=15, w=320, h=180, fps=24)
+    _make_clip(seam_vid, "yellow", frames=60, w=320, h=180, fps=24)
+    comfy_in = tmp_path / "comfy_in"
+    comfy_in.mkdir()
+    mock_work = tmp_path / "mock_work"
+    mock_work.mkdir()
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+
+    proc = subprocess.Popen(
+        [
+            sys.executable, os.path.join(REPO, "mock_comfy.py"), str(port),
+            "--input-dir", str(comfy_in), "--seam-video", seam_vid,
+            "--work-dir", str(mock_work),
+        ],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    )
+    try:
+        for _ in range(30):
+            try:
+                urllib.request.urlopen(f"http://127.0.0.1:{port}/object_info/FILM%20VFI", timeout=1)
+                break
+            except Exception:
+                time.sleep(0.1)
+
+        out = str(tmp_path / "morph_no_acf.mp4")
+        r = _run_cli([
+            "join", "--input", c1, c2, "--out", out,
+            "--mode", "auto", "--seam-vfi", "film", "--seam-multiplier", "6",
+            "--comfy-url", f"http://127.0.0.1:{port}",
+            "--comfy-input", str(comfy_in), "--no-audio-crossfade", "--log",
+        ])
+        assert r.returncode == 0, r.stderr + r.stdout
+        rep = json.load(open(str(tmp_path / "morph_no_acf.report.json"), encoding="utf-8"))
+        assert rep["audio_crossfade"] is False
+        assert rep["seams"][0]["audio"] == "silence"
+        raw = subprocess.run(
+            ["ffmpeg", "-v", "error", "-i", out, "-vn", "-ac", "1", "-ar", "48000", "-f", "f32le", "-"],
+            stdout=subprocess.PIPE, check=True,
+        ).stdout
+        pcm = np.frombuffer(raw, dtype=np.float32)
+        s0 = int((15.2 / 24.0) * 48000)
+        s1 = int((19.8 / 24.0) * 48000)
+        assert float(np.sqrt(np.mean(pcm[s0:s1] ** 2))) < 0.005
+    finally:
+        proc.terminate()
+        proc.wait(timeout=5)
+
+
+def test_default_mode_is_auto_and_deprecated_flags_removed(tmp_path):
+    """--mode defaults to auto, and removed legacy flags fail cleanly."""
+    c1 = str(tmp_path / "c1.mp4")
+    c2 = str(tmp_path / "c2.mp4")
+    _make_clip(c1, "red", frames=15)
+    _make_clip(c2, "blue", frames=15)
+    out = str(tmp_path / "nested_dir" / "out_default.mp4")
+    r = _run_cli(["join", "--input", c1, c2, "--out", out, "--log"])
+    assert r.returncode == 0, r.stderr + r.stdout
+    rep = json.load(open(str(tmp_path / "nested_dir" / "out_default.report.json"), encoding="utf-8"))
+    assert rep["target"]["mode"] == "auto"
+    assert rep["seams"][0]["action"] == "soft_fade"
+
+    for bad_flag in ("--files", "--report", "--rife-seams", "--rife-comfyui-seams"):
+        r_bad = _run_cli(["join", bad_flag])
+        assert r_bad.returncode != 0
+
+
+def test_overwrite_confirmation_and_force_flag(tmp_path):
+    """Existing --out triggers overwrite prompt; -y overwrites without prompt."""
+    c1 = str(tmp_path / "c1.mp4")
+    c2 = str(tmp_path / "c2.mp4")
+    _make_clip(c1, "red", frames=12)
+    _make_clip(c2, "blue", frames=12)
+    out = str(tmp_path / "existing.mp4")
+    with open(out, "wb") as f:
+        f.write(b"dummy")
+
+    # Answering 'n' aborts before clobbering file
+    r_no = _run_cli(["join", "--input", c1, c2, "--out", out, "--lang", "en"], stdin_text="n\n")
+    assert r_no.returncode != 0
+    assert "Overwrite?" in (r_no.stdout + r_no.stderr)
+    assert open(out, "rb").read() == b"dummy"
+
+    # Answering 'y' overwrites
+    r_yes = _run_cli(["join", "--input", c1, c2, "--out", out, "--lang", "en"], stdin_text="y\n")
+    assert r_yes.returncode == 0, r_yes.stderr + r_yes.stdout
+    assert os.path.getsize(out) > 500
+
+    # -y bypasses prompt completely
+    r_force = _run_cli(["join", "--input", c1, c2, "--out", out, "-y", "--lang", "en"])
+    assert r_force.returncode == 0, r_force.stderr + r_force.stdout
+
+
+def test_comfy_temp_cleanup_and_http_upload(tmp_path):
+    """ComfyUI/input temp files are removed unless --keep-temp, and omitting --comfy-input uses HTTP /upload/image."""
+    import socket, time, urllib.request
+    c1 = str(tmp_path / "c1.mp4")
+    c2 = str(tmp_path / "c2.mp4")
+    seam_vid = str(tmp_path / "seam_zone.mp4")
+    _make_clip(c1, "red", frames=15, w=320, h=180, fps=24)
+    _make_clip(c2, "blue", frames=15, w=320, h=180, fps=24)
+    _make_clip(seam_vid, "yellow", frames=60, w=320, h=180, fps=24)
+    comfy_in = tmp_path / "comfy_in"
+    comfy_in.mkdir()
+    mock_work = tmp_path / "mock_work"
+    mock_work.mkdir()
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+
+    proc = subprocess.Popen(
+        [
+            sys.executable, os.path.join(REPO, "mock_comfy.py"), str(port),
+            "--input-dir", str(comfy_in), "--seam-video", seam_vid,
+            "--work-dir", str(mock_work),
+        ],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    )
+    try:
+        for _ in range(30):
+            try:
+                urllib.request.urlopen(f"http://127.0.0.1:{port}/object_info/FILM%20VFI", timeout=1)
+                break
+            except Exception:
+                time.sleep(0.1)
+
+        # 1. With --comfy-input and default cleanup -> comfy_in has no lingering seam_*.mp4
+        out1 = str(tmp_path / "cleanup_out.mp4")
+        r1 = _run_cli([
+            "join", "--input", c1, c2, "--out", out1,
+            "--seam-vfi", "film", "--seam-multiplier", "6",
+            "--comfy-url", f"http://127.0.0.1:{port}",
+            "--comfy-input", str(comfy_in),
+        ])
+        assert r1.returncode == 0, r1.stderr + r1.stdout
+        assert [f for f in os.listdir(comfy_in) if f.startswith("seam_")] == []
+
+        # 2. Without --comfy-input -> uploads over HTTP POST /upload/image
+        out2 = str(tmp_path / "http_upload_out.mp4")
+        r2 = _run_cli([
+            "join", "--input", c1, c2, "--out", out2,
+            "--seam-vfi", "film", "--seam-multiplier", "6",
+            "--comfy-url", f"http://127.0.0.1:{port}", "--no-cache", "--log",
+        ])
+        assert r2.returncode == 0, r2.stderr + r2.stdout
+        rep2 = json.load(open(str(tmp_path / "http_upload_out.report.json"), encoding="utf-8"))
+        assert rep2["seams"][0]["action"] == "morph"
+        assert rep2["output"]["frames"] == 35
+        assert len([f for f in os.listdir(comfy_in) if f.startswith("seam_")]) >= 2
+    finally:
+        proc.terminate()
+        proc.wait(timeout=5)
+
+
+def test_smooth_single_video_detects_and_repairs_jump(tmp_path):
+    """smooth detects internal cuts/jumps in 1 clip, repairs with morph + audio crossfade, and skips clean clips."""
+    import numpy as np, socket, time, urllib.request
+    p1 = str(tmp_path / "part1.mp4")
+    p2 = str(tmp_path / "part2.mp4")
+    joined_cut = str(tmp_path / "single_with_jump.mp4")
+    smooth_src = str(tmp_path / "already_smooth.mp4")
+    seam_vid = str(tmp_path / "seam_zone.mp4")
+    _make_clip(p1, "red", frames=20, w=320, h=180, fps=24)
+    _make_clip(p2, "blue", frames=20, w=320, h=180, fps=24)
+    _make_clip(smooth_src, "green", frames=30, w=320, h=180, fps=24)
+    _make_clip(seam_vid, "yellow", frames=60, w=320, h=180, fps=24)
+
+    # Concatenate p1 + p2 into a single file with a sharp internal jump at frame 19->20
+    r_cut = _run_cli(["join", "--input", p1, p2, "--out", joined_cut, "--mode", "cut"])
+    assert r_cut.returncode == 0, r_cut.stderr + r_cut.stdout
+
+    # 1. Single-clip analyze finds the internal jump
+    rep_a = str(tmp_path / "single_analyze.json")
+    r_an = _run_cli(["analyze", "--input", joined_cut, "--log", rep_a, "--lang", "en"])
+    assert r_an.returncode == 0, r_an.stderr + r_an.stdout
+    data_a = json.load(open(rep_a, encoding="utf-8"))
+    assert data_a["single_clip"] is True
+    assert len(data_a["seams"]) == 1
+    assert data_a["seams"][0]["frame"] == 19
+
+    # 2. smooth on already-smooth clip leaves frame count untouched (0 jumps)
+    out_clean = str(tmp_path / "clean_smoothed.mp4")
+    r_cl = _run_cli(["smooth", "--input", smooth_src, "--out", out_clean, "--log"])
+    assert r_cl.returncode == 0, r_cl.stderr + r_cl.stdout
+    rep_cl = json.load(open(str(tmp_path / "clean_smoothed.report.json"), encoding="utf-8"))
+    assert rep_cl["seams"] == []
+    assert rep_cl["output"]["frames"] == 30
+
+    # 3. smooth with mock ComfyUI repairs internal jump via morph bridge (20 + 20 + 5 = 45 frames)
+    comfy_in = tmp_path / "comfy_in"
+    comfy_in.mkdir()
+    mock_work = tmp_path / "mock_work"
+    mock_work.mkdir()
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    proc = subprocess.Popen(
+        [
+            sys.executable, os.path.join(REPO, "mock_comfy.py"), str(port),
+            "--input-dir", str(comfy_in), "--seam-video", seam_vid,
+            "--work-dir", str(mock_work),
+        ],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    )
+    try:
+        for _ in range(30):
+            try:
+                urllib.request.urlopen(f"http://127.0.0.1:{port}/object_info/FILM%20VFI", timeout=1)
+                break
+            except Exception:
+                time.sleep(0.1)
+        out_repaired = str(tmp_path / "repaired_smooth.mp4")
+        r_sm = _run_cli([
+            "smooth", "--input", joined_cut, "--out", out_repaired,
+            "--seam-vfi", "film", "--seam-multiplier", "6",
+            "--comfy-url", f"http://127.0.0.1:{port}", "--log", "--lang", "en",
+        ])
+        assert r_sm.returncode == 0, r_sm.stderr + r_sm.stdout
+        rep_sm = json.load(open(str(tmp_path / "repaired_smooth.report.json"), encoding="utf-8"))
+        assert rep_sm["smooth"] is True
+        assert rep_sm["seams"][0]["action"] == "morph"
+        assert rep_sm["seams"][0]["zone"] == 5
+        assert rep_sm["output"]["frames"] == 45
+        assert rep_sm["seams"][0]["audio"] == "morph_crossfade"
+        raw = subprocess.run(
+            ["ffmpeg", "-v", "error", "-i", out_repaired, "-vn", "-ac", "1", "-ar", "48000", "-f", "f32le", "-"],
+            stdout=subprocess.PIPE, check=True,
+        ).stdout
+        pcm = np.frombuffer(raw, dtype=np.float32)
+        s0, s1 = int((20 / 24.0) * 48000), int((25 / 24.0) * 48000)
+        assert float(np.sqrt(np.mean(pcm[s0:s1] ** 2))) > 0.05
+    finally:
+        proc.terminate()
+        proc.wait(timeout=5)
+
+def test_explicit_seam_vfi_prompts_cpu_or_abort_when_comfy_unreachable(tmp_path):
+    """Unreachable ComfyUI warns about CPU limitations and lets user abort (Q) or switch to CPU mode (c)."""
+    import socket
+    c1 = str(tmp_path / "c1.mp4")
+    c2 = str(tmp_path / "c2.mp4")
+    _make_clip(c1, "red", frames=15)
+    _make_clip(c2, "blue", frames=15)
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        dead_port = s.getsockname()[1]
+
+    bad_url = f"http://127.0.0.1:{dead_port}"
+
+    # 1. Default / 'q' aborts cleanly with CPU warning shown
+    out_j = str(tmp_path / "out_j_abort.mp4")
+    rj = _run_cli(
+        ["join", "--input", c1, c2, "--out", out_j, "--seam-vfi", "film", "--comfy-url", bad_url, "--lang", "en"],
+        stdin_text="q\n",
+    )
+    assert rj.returncode != 0
+    assert "CPU-only mode limitations" in (rj.stdout + rj.stderr)
+    assert not os.path.exists(out_j)
+
+    out_s = str(tmp_path / "out_s_abort.mp4")
+    rs = _run_cli(
+        ["smooth", "--input", c1, "--out", out_s, "--seam-vfi", "film", "--comfy-url", bad_url, "--lang", "ru"],
+        stdin_text="q\n",
+    )
+    assert rs.returncode != 0
+    assert "Ограничения режима CPU" in (rs.stdout + rs.stderr)
+    assert not os.path.exists(out_s)
+
+    # 2. Choosing 'c' switches cleanly to CPU FFmpeg fallback
+    out_cpu_j = str(tmp_path / "out_j_cpu.mp4")
+    rcj = _run_cli(
+        ["join", "--input", c1, c2, "--out", out_cpu_j, "--seam-vfi", "film", "--comfy-url", bad_url, "--log", "--lang", "en"],
+        stdin_text="c\n",
+    )
+    assert rcj.returncode == 0, rcj.stderr + rcj.stdout
+    assert "Switched to CPU mode" in rcj.stdout
+    rep_j = json.load(open(str(tmp_path / "out_j_cpu.report.json"), encoding="utf-8"))
+    assert rep_j["vfi_backend"] == "none"
+    assert rep_j["seams"][0]["action"] == "soft_fade"
+
+    # 3. Top-level -h shows detailed RU and EN help
+    h_en = _run_cli(["--lang", "en", "-h"])
+    assert h_en.returncode == 0 and "JOIN MODES" in h_en.stdout and "smooth" in h_en.stdout
+    h_ru = _run_cli(["--lang", "ru", "-h"])
+    assert h_ru.returncode == 0 and "РЕЖИМЫ СБОРКИ" in h_ru.stdout and "ПОДКОМАНДЫ" in h_ru.stdout
+
+def test_manual_mode_picks_film_or_rife_without_cli_seam_vfi(tmp_path):
+    """In --mode manual without --seam-vfi, menu offers FILM/RIFE and applies morph in one pass."""
+    import socket, time, urllib.request
+    c1 = str(tmp_path / "c1.mp4")
+    c2 = str(tmp_path / "c2.mp4")
+    seam_vid = str(tmp_path / "seam_zone.mp4")
+    _make_clip(c1, "red", frames=15, w=320, h=180, fps=24)
+    _make_clip(c2, "blue", frames=15, w=320, h=180, fps=24)
+    _make_clip(seam_vid, "yellow", frames=60, w=320, h=180, fps=24)
+    comfy_in = tmp_path / "comfy_in"
+    comfy_in.mkdir()
+    mock_work = tmp_path / "mock_work"
+    mock_work.mkdir()
+
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+
+    proc = subprocess.Popen(
+        [
+            sys.executable, os.path.join(REPO, "mock_comfy.py"), str(port),
+            "--input-dir", str(comfy_in), "--seam-video", seam_vid,
+            "--work-dir", str(mock_work),
+        ],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    )
+    try:
+        for _ in range(30):
+            try:
+                urllib.request.urlopen(f"http://127.0.0.1:{port}/object_info/FILM%20VFI", timeout=1)
+                break
+            except Exception:
+                time.sleep(0.1)
+
+        out = str(tmp_path / "manual_pick_film.mp4")
+        # 5 (morph) -> 1 (FILM) -> 3 (preset morph_large M=6, bridge +5f, single pass)
+        r = _run_cli(
+            [
+                "join", "--input", c1, c2, "--out", out,
+                "--mode", "manual",
+                "--comfy-url", f"http://127.0.0.1:{port}",
+                "--comfy-input", str(comfy_in),
+                "--log", "--lang", "en", "-y",
+            ],
+            stdin_text="5\n1\n3\n",
+        )
+        assert r.returncode == 0, r.stderr + r.stdout
+        assert "[select FILM / RIFE]" in r.stdout
+        assert '--seam-vfi film --seam-override "1:morph@M6"' in r.stdout
+        rep = json.load(open(str(tmp_path / "manual_pick_film.report.json"), encoding="utf-8"))
+        assert rep["vfi_backend"] == "film"
+        assert rep["seams"][0]["action"] == "morph"
+        assert rep["seams"][0]["zone"] == 5
+        assert rep["seams"][0]["preset"] == "morph_large"
+        assert rep["seams"][0]["preset_source"] == "manual"
+        assert rep["output"]["frames"] == 35
+    finally:
+        proc.terminate()
+        proc.wait(timeout=5)
+
+
+def test_audio_exact_overlap_and_long_fade_cap(tmp_path):
+    """exact drop_duplicate uses 30-40ms honest overlap (no dip hole); long fade caps audio overlap at 300ms."""
+    import numpy as np
+    c1 = str(tmp_path / "ex1.mp4")
+    c2 = str(tmp_path / "ex2.mp4")
+    # Identical frame color -> matched=True duplicate frame dropped at seam
+    _make_clip(c1, "red", frames=30, fps=24)
+    _make_clip(c2, "red", frames=30, fps=24)
+    out_exact = str(tmp_path / "out_exact.mp4")
+    r_ex = _run_cli(["join", "--input", c1, c2, "--out", out_exact, "--mode", "exact", "--log"])
+    assert r_ex.returncode == 0, r_ex.stderr + r_ex.stdout
+    rep_ex = json.load(open(str(tmp_path / "out_exact.report.json"), encoding="utf-8"))
+    assert rep_ex["seams"][0]["action"] == "drop_duplicate"
+    assert rep_ex["seams"][0]["audio"] == "exact_crossfade"
+    # Audio duration matches video duration closely (59 frames @ 24fps = 2.458s)
+    v_dur = rep_ex["output"]["duration"]
+    raw_ex = subprocess.run(
+        ["ffmpeg", "-v", "error", "-i", out_exact, "-vn", "-ac", "1", "-ar", "48000", "-f", "f32le", "-"],
+        stdout=subprocess.PIPE, check=True,
+    ).stdout
+    pcm_ex = np.frombuffer(raw_ex, dtype=np.float32)
+    a_dur = len(pcm_ex) / 48000.0
+    assert abs(a_dur - v_dur) < 0.06, f"Audio/video drift on exact: a={a_dur:.3f}, v={v_dur:.3f}"
+    # No silence dip hole at the 30/24 = 1.25s boundary: midpoint RMS stays substantial
+    mid = int(1.25 * 48000)
+    w = int(0.012 * 48000)
+    rms_mid = float(np.sqrt(np.mean(pcm_ex[mid - w:mid + w] ** 2)))
+    assert rms_mid > 0.04, f"Expected smooth exact overlap without dip hole, got RMS={rms_mid}"
+
+    # Long soft_fade (e.g. --fade-ms 800 on auto/cut fallback -> 1.2s different scenes) caps overlap
+    d1 = str(tmp_path / "diff1.mp4")
+    d2 = str(tmp_path / "diff2.mp4")
+    _make_clip(d1, "red", frames=48, fps=24)
+    _make_clip(d2, "blue", frames=48, fps=24)
+    out_lf = str(tmp_path / "out_longfade.mp4")
+    r_lf = _run_cli(["join", "--input", d1, d2, "--out", out_lf, "--mode", "auto", "--fade-ms", "800", "--log"])
+    assert r_lf.returncode == 0, r_lf.stderr + r_lf.stdout
+    rep_lf = json.load(open(str(tmp_path / "out_longfade.report.json"), encoding="utf-8"))
+    assert rep_lf["seams"][0]["action"] == "soft_fade"
+    assert rep_lf["seams"][0]["audio"] == "crossfade_capped"
+    raw_lf = subprocess.run(
+        ["ffmpeg", "-v", "error", "-i", out_lf, "-vn", "-ac", "1", "-ar", "48000", "-f", "f32le", "-"],
+        stdout=subprocess.PIPE, check=True,
+    ).stdout
+    a_dur_lf = len(np.frombuffer(raw_lf, dtype=np.float32)) / 48000.0
+    assert abs(a_dur_lf - rep_lf["output"]["duration"]) < 0.06
+
+
+def test_long_morph_audio_modes_ambient_stretch_and_auto(tmp_path):
+    """Long morph bridges (>220ms) support ambient (capped tail), stretch (forward atempo), and auto."""
+    import numpy as np, socket, time, urllib.request
+    c1 = str(tmp_path / "c1.mp4")
+    c2 = str(tmp_path / "c2.mp4")
+    seam_vid = str(tmp_path / "seam_zone.mp4")
+    _make_clip(c1, "red", frames=30, w=320, h=180, fps=24)
+    # Give c2 a distinct 660 Hz tone so crossfade midpoint doesn't cancel pure 440Hz phase
+    subprocess.run([
+        "ffmpeg", "-y", "-v", "error",
+        "-f", "lavfi", "-i", "color=c=blue:s=320x180:r=24:d=1.2500",
+        "-f", "lavfi", "-i", "sine=frequency=660:duration=1.2500",
+        "-c:v", "libx264", "-crf", "18", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest", c2,
+    ], check=True)
+    _make_clip(seam_vid, "yellow", frames=80, w=320, h=180, fps=24)
+    comfy_in = tmp_path / "comfy_in"
+    comfy_in.mkdir()
+    mock_work = tmp_path / "mock_work"
+    mock_work.mkdir()
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+
+    proc = subprocess.Popen(
+        [
+            sys.executable, os.path.join(REPO, "mock_comfy.py"), str(port),
+            "--input-dir", str(comfy_in), "--seam-video", seam_vid,
+            "--work-dir", str(mock_work),
+        ],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    )
+    try:
+        for _ in range(30):
+            try:
+                urllib.request.urlopen(f"http://127.0.0.1:{port}/object_info/FILM%20VFI", timeout=1)
+                break
+            except Exception:
+                time.sleep(0.1)
+
+        # M=12 @ 24fps -> Z=11 frames = 0.458s (> 0.22s long morph threshold)
+        # 1. Explicit --morph-audio ambient
+        out_amb = str(tmp_path / "morph_amb.mp4")
+        r_amb = _run_cli([
+            "join", "--input", c1, c2, "--out", out_amb,
+            "--mode", "auto", "--seam-vfi", "film", "--seam-multiplier", "12",
+            "--morph-audio", "ambient",
+            "--comfy-url", f"http://127.0.0.1:{port}", "--comfy-input", str(comfy_in), "--log",
+        ])
+        assert r_amb.returncode == 0, r_amb.stderr + r_amb.stdout
+        rep_amb = json.load(open(str(tmp_path / "morph_amb.report.json"), encoding="utf-8"))
+        assert rep_amb["seams"][0]["audio"] == "morph_ambient"
+        assert rep_amb["output"]["frames"] == 71  # 30 + 11 + 30
+        raw_amb = subprocess.run(
+            ["ffmpeg", "-v", "error", "-i", out_amb, "-vn", "-ac", "1", "-ar", "48000", "-f", "f32le", "-"],
+            stdout=subprocess.PIPE, check=True,
+        ).stdout
+        pcm_amb = np.frombuffer(raw_amb, dtype=np.float32)
+        assert abs(len(pcm_amb) / 48000.0 - rep_amb["output"]["duration"]) < 0.06
+        # Center of 0.458s bridge (around 1.25 + 0.23 = 1.48s) stays quiet because tails <= 150ms
+        mid_a = int(1.48 * 48000)
+        assert float(np.sqrt(np.mean(pcm_amb[mid_a - 1200:mid_a + 1200] ** 2))) < 0.01
+
+        # 2. Explicit --morph-audio stretch (continuous tone -> forward WSOLA atempo)
+        out_str = str(tmp_path / "morph_str.mp4")
+        r_str = _run_cli([
+            "join", "--input", c1, c2, "--out", out_str,
+            "--mode", "auto", "--seam-vfi", "film", "--seam-multiplier", "12",
+            "--morph-audio", "stretch",
+            "--comfy-url", f"http://127.0.0.1:{port}", "--comfy-input", str(comfy_in), "--log",
+        ])
+        assert r_str.returncode == 0, r_str.stderr + r_str.stdout
+        rep_str = json.load(open(str(tmp_path / "morph_str.report.json"), encoding="utf-8"))
+        assert rep_str["seams"][0]["audio"] == "morph_stretch"
+        raw_str = subprocess.run(
+            ["ffmpeg", "-v", "error", "-i", out_str, "-vn", "-ac", "1", "-ar", "48000", "-f", "f32le", "-"],
+            stdout=subprocess.PIPE, check=True,
+        ).stdout
+        pcm_str = np.frombuffer(raw_str, dtype=np.float32)
+        assert abs(len(pcm_str) / 48000.0 - rep_str["output"]["duration"]) < 0.06
+        # Center of stretched bridge remains actively sounding (not muted!)
+        assert float(np.sqrt(np.mean(pcm_str[mid_a - 1200:mid_a + 1200] ** 2))) > 0.02
+
+        # 3. Default --morph-audio auto on continuous synthetic sine picks stretch
+        out_auto = str(tmp_path / "morph_auto.mp4")
+        r_auto = _run_cli([
+            "join", "--input", c1, c2, "--out", out_auto,
+            "--mode", "auto", "--seam-vfi", "film", "--seam-multiplier", "12",
+            "--comfy-url", f"http://127.0.0.1:{port}", "--comfy-input", str(comfy_in), "--log",
+        ])
+        assert r_auto.returncode == 0, r_auto.stderr + r_auto.stdout
+        rep_auto = json.load(open(str(tmp_path / "morph_auto.report.json"), encoding="utf-8"))
+        assert rep_auto["seams"][0]["audio"] == "morph_stretch"
+    finally:
+        proc.terminate()
+        proc.wait(timeout=5)
+
+
+def test_semiauto_presets_fps_portability_legacy_and_dialog_controls(tmp_path):
+    """Covers TZ criteria 1-6: presets in plan/report, FPS-independent tokens, legacy tokens, conflicts, -/+, back [b], and smooth."""
+    c24_a = str(tmp_path / "a24.mp4")
+    c24_b = str(tmp_path / "b24.mp4")
+    _make_clip(c24_a, "red", frames=36, fps=24)
+    _make_clip(c24_b, "blue", frames=36, fps=24)
+
+    c30_a = str(tmp_path / "a30.mp4")
+    c30_b = str(tmp_path / "b30.mp4")
+    _make_clip(c30_a, "red", frames=45, fps=30)
+    _make_clip(c30_b, "blue", frames=45, fps=30)
+
+    # Criterion 1 & 2 & 4 & 6: Pick fade -> preset 1 (fade_short 120ms) emits conflict notice on different scenes & replay token
+    # Also test '+' step shorter->longer on Screen 1, then go back via [b] wait—single seam, test [n] back: no, test -/+ right here!
+    out_q = str(tmp_path / "semi_preset.mp4")
+    r_q = _run_cli(
+        ["join", "--input", c24_a, c24_b, "--out", out_q, "--mode", "auto", "-i", "--lang", "en", "--log"],
+        # Choose 3 (fade) -> 1 (fade_short 120ms): emits metric conflict notice and builds
+        stdin_text="3\n1\n",
+    )
+    assert r_q.returncode == 0, r_q.stderr + r_q.stdout
+    assert "fade_short" in r_q.stdout
+    assert "Notice:" in r_q.stdout  # non-blocking conflict warning on different scenes + fade_short
+    assert 'Replay manual choices with: --seam-override "1:fade@120ms"' in r_q.stdout
+    rep_q = json.load(open(str(tmp_path / "semi_preset.report.json"), encoding="utf-8"))
+    assert rep_q["seams"][0]["preset"] == "fade_short"
+    assert rep_q["seams"][0]["preset_source"] == "manual"
+    assert rep_q["seams"][0]["zone"] == 3  # round(0.120 * 24) = 3
+
+    # Criterion 3: Same FPS-independent token 1:fade@400ms on 24fps (10f) vs 30fps (12f) gives identical 0.40s duration
+    out_24 = str(tmp_path / "tok24.mp4")
+    out_30 = str(tmp_path / "tok30.mp4")
+    r24 = _run_cli(["join", "--input", c24_a, c24_b, "--out", out_24, "--seam-override", "1:fade@400ms", "--log"])
+    r30 = _run_cli(["join", "--input", c30_a, c30_b, "--out", out_30, "--seam-override", "1:fade@400ms", "--log"])
+    assert r24.returncode == 0 and r30.returncode == 0
+    rep24 = json.load(open(str(tmp_path / "tok24.report.json"), encoding="utf-8"))
+    rep30 = json.load(open(str(tmp_path / "tok30.report.json"), encoding="utf-8"))
+    assert rep24["seams"][0]["zone"] == 10 and rep24["seams"][0]["preset"] == "fade_medium"
+    assert rep30["seams"][0]["zone"] == 12 and rep30["seams"][0]["preset"] == "fade_medium"
+    assert abs((rep24["seams"][0]["zone"] / 24.0) - (rep30["seams"][0]["zone"] / 30.0)) <= (1.0 / 24.0)
+
+    # Criterion 5: Legacy frame-based token 1:fade:10 still sets exact 10 frames even at 30fps
+    out_leg = str(tmp_path / "legacy.mp4")
+    r_leg = _run_cli(["join", "--input", c30_a, c30_b, "--out", out_leg, "--seam-override", "1:fade:10", "--log"])
+    assert r_leg.returncode == 0
+    rep_leg = json.load(open(str(tmp_path / "legacy.report.json"), encoding="utf-8"))
+    assert rep_leg["seams"][0]["zone"] == 10
+    assert rep_leg["seams"][0]["preset_source"] == "manual"
+
+    # Global --seam-preset works cleanly without interactive dialog
+    out_sp = str(tmp_path / "sp.mp4")
+    r_sp = _run_cli(["join", "--input", c24_a, c24_b, "--out", out_sp, "--seam-preset", "fade_short", "--log"])
+    assert r_sp.returncode == 0
+    rep_sp = json.load(open(str(tmp_path / "sp.report.json"), encoding="utf-8"))
+    assert rep_sp["seams"][0]["preset"] == "fade_short"
+    assert rep_sp["seams"][0]["preset_source"] == "preset"
+    assert rep_sp["seams"][0]["zone"] == 3
+
+    # Multi-seam navigation: '-' / '+' step on seam 1, advance, 'b' back to seam 1 and pick cut
+    c24_c = str(tmp_path / "c24.mp4")
+    _make_clip(c24_c, "green", frames=36, fps=24)
+    out_nav = str(tmp_path / "nav.mp4")
+    r_nav = _run_cli(
+        ["join", "--input", c24_a, c24_b, c24_c, "--out", out_nav, "--mode", "manual", "--lang", "en", "--log"],
+        # Seam 1: '-' steps 600ms->400ms, enter accepts; Seam 2: 'b' back to seam 1 -> '2' (cut); Seam 2: 'A' accept all
+        stdin_text="-\na\nb\n2\nA\n",
+    )
+    assert r_nav.returncode == 0, r_nav.stderr + r_nav.stdout
+    rep_nav = json.load(open(str(tmp_path / "nav.report.json"), encoding="utf-8"))
+    assert rep_nav["seams"][0]["action"] == "hard_cut" and rep_nav["seams"][0]["preset"] == "cut"
+    assert rep_nav["seams"][1]["preset_source"] == "auto"
+    assert 'Replay manual choices with: --seam-override "1:cut"' in r_nav.stdout
+
+
+def test_smooth_manual_hides_exact_and_edits_jump(tmp_path):
+    """In smooth manual mode, 1) exact is hidden from Families and -/+ stepping works cleanly."""
+    v1 = str(tmp_path / "p1.mp4")
+    v2 = str(tmp_path / "p2.mp4")
+    joined = str(tmp_path / "jump_src.mp4")
+    _make_clip(v1, "red", frames=24, w=320, h=180, fps=24)
+    _make_clip(v2, "blue", frames=24, w=320, h=180, fps=24)
+    subprocess.run([
+        "ffmpeg", "-y", "-v", "error", "-i", v1, "-i", v2,
+        "-filter_complex", "[0:v][1:v]concat=n=2:v=1:a=0[v];[0:a][1:a]concat=n=2:v=0:a=1[a]",
+        "-map", "[v]", "-map", "[a]", "-c:v", "libx264", "-crf", "16", "-pix_fmt", "yuv420p", joined,
+    ], check=True)
+    out_sm = str(tmp_path / "sm_manual.mp4")
+    r = _run_cli(
+        ["smooth", "--input", joined, "--out", out_sm, "--mode", "manual", "--lang", "en", "--log"],
+        # Step '-' (600ms->400ms) and accept
+        stdin_text="-\na\n",
+    )
+    assert r.returncode == 0, r.stderr + r.stdout
+    assert "1) exact" not in r.stdout
+    rep = json.load(open(str(tmp_path / "sm_manual.report.json"), encoding="utf-8"))
+    assert rep["seams"][0]["preset"] == "fade_medium"
+    assert rep["seams"][0]["preset_source"] == "manual"
+
+
+def test_filename_order_detection_and_interactive_picker(tmp_path):
+    """Detects mixed/output-like filenames while allowing skipped numbers in one template; tests list & step-by-step pickers."""
+    # 1. Unit checks on detect_filename_order_issues
+    clean_skipped = ["d/video_1.mp4", "d/video_2.mp4", "d/video_5.mp4"]
+    assert jc.detect_filename_order_issues(clean_skipped)["ambiguous"] is False
+
+    uniform_out = ["d/out_1.mp4", "d/out_2.mp4", "d/out_3.mp4"]
+    assert jc.detect_filename_order_issues(uniform_out)["ambiguous"] is False
+
+    no_nums = ["d/intro.mp4", "d/middle.mp4", "d/outro.mp4"]
+    assert jc.detect_filename_order_issues(no_nums)["ambiguous"] is True
+
+    mixed = [
+        "d/finalvideo.mp4",
+        "d/video6.mp4",
+        "d/video_1.mp4",
+        "d/video_2.mp4",
+        "d/video_5.mp4",
+    ]
+    scan = jc.detect_filename_order_issues(mixed)
+    assert scan["ambiguous"] is True
+    assert "d/finalvideo.mp4" in scan["tags"]
+
+    # 2. Fast CLI analyze test with user's exact filenames & one-shot sequence "3,4,5,2" (dropping finalvideo.mp4)
+    mix_dir = tmp_path / "mix"
+    mix_dir.mkdir()
+    _make_clip(str(mix_dir / "finalvideo.mp4"), "black", frames=6, fps=24)
+    _make_clip(str(mix_dir / "video6.mp4"), "yellow", frames=6, fps=24)
+    _make_clip(str(mix_dir / "video_1.mp4"), "red", frames=6, fps=24)
+    _make_clip(str(mix_dir / "video_2.mp4"), "green", frames=6, fps=24)
+    _make_clip(str(mix_dir / "video_5.mp4"), "blue", frames=6, fps=24)
+
+    rep_an = tmp_path / "an.report.json"
+    # natural order puts: 1) finalvideo.mp4, 2) video6.mp4, 3) video_1.mp4, 4) video_2.mp4, 5) video_5.mp4
+    r_list = _run_cli(
+        ["analyze", "--input-dir", str(mix_dir), "--log", str(rep_an), "--lang", "en"],
+        stdin_text="3,4,5,2\n",
+    )
+    assert r_list.returncode == 0, r_list.stderr + r_list.stdout
+    assert "ambiguous filename sequence" in r_list.stdout
+    assert "[looks like previous render]" in r_list.stdout
+    assert "Replay exact order without prompt: --input" in r_list.stdout
+    rep_data = json.load(open(str(rep_an), encoding="utf-8"))
+    assert [c["name"] for c in rep_data["clips"]] == [
+        "video_1.mp4", "video_2.mp4", "video_5.mp4", "video6.mp4"
+    ]
+
+    # 3. Step-by-step 's' picker on join (3 -> 4 -> 5 -> 2 -> Enter to finish)
+    out_step = str(tmp_path / "ordered_step.mp4")
+    r_step = _run_cli(
+        ["join", "--input-dir", str(mix_dir), "--out", out_step, "--mode", "cut", "--lang", "en", "--log", "-y"],
+        stdin_text="s\n3\n4\n5\n2\n\n",
+    )
+    assert r_step.returncode == 0, r_step.stderr + r_step.stdout
+    rep_step = json.load(open(str(tmp_path / "ordered_step.report.json"), encoding="utf-8"))
+    assert [c["name"] for c in rep_step["clips"]] == [
+        "video_1.mp4", "video_2.mp4", "video_5.mp4", "video6.mp4"
+    ]
+
+    # 4. Clean folder with skipped numbers only (video_1, video_2, video_5) does NOT prompt
+    clean_dir = tmp_path / "clean_skip"
+    clean_dir.mkdir()
+    _make_clip(str(clean_dir / "video_1.mp4"), "red", frames=6, fps=24)
+    _make_clip(str(clean_dir / "video_2.mp4"), "green", frames=6, fps=24)
+    _make_clip(str(clean_dir / "video_5.mp4"), "blue", frames=6, fps=24)
+    r_clean = _run_cli(["analyze", "--input-dir", str(clean_dir), "--lang", "en"])
+    assert r_clean.returncode == 0, r_clean.stderr + r_clean.stdout
+    assert "ambiguous filename sequence" not in r_clean.stdout
+
+    # 5. EOF stdin does not stall or crash on ambiguous directory
+    r_eof = _run_cli(["analyze", "--input-dir", str(mix_dir), "--lang", "en"], stdin_text="")
+    assert r_eof.returncode == 0, r_eof.stderr + r_eof.stdout
+    assert "EOF: using default natural order" in r_eof.stdout
+def test_resolution_and_fps_selection_dialog(tmp_path):
+    """Prompts for resolution/fit/FPS/interp only when resolution or FPS differs (not frame count), with -y and EOF safety."""
+    c1 = str(tmp_path / "clip_1.mp4")
+    c2 = str(tmp_path / "clip_2.mp4")
+    # Different resolution (320x180 vs 240x320), different aspect ratio, different FPS (24 vs 30)
+    _make_clip(c1, "red", frames=8, w=320, h=180, fps=24)
+    _make_clip(c2, "blue", frames=10, w=240, h=320, fps=30)
+
+    # 1. Interactive choice: custom 320x240, fit=crop (2), FPS=30 (option 2), interp=minterpolate (2)
+    out_custom = str(tmp_path / "out_custom.mp4")
+    r = _run_cli(
+        ["join", "--input", c1, c2, "--out", out_custom, "--mode", "cut", "--log", "--lang", "en"],
+        stdin_text="320x240\n2\n2\n2\n",
+    )
+    assert r.returncode == 0, r.stderr + r.stdout
+    assert "Clip resolutions differ -> choose target output resolution:" in r.stdout
+    assert "Aspect ratios differ (pad bars up to" in r.stdout
+    assert "5) ProPainterOutpaint" in r.stdout
+    assert "Clip FPS values differ -> choose target output FPS:" in r.stdout
+    assert "Target 30 fps exceeds 24 fps -> choose FPS upsampling method:" in r.stdout
+    assert (
+        "Replay format choices without prompt: --width 320 --height 240 --fit crop --crop-anchor top --fps 30 --interp minterpolate"
+        in r.stdout
+    )
+    rep = json.load(open(str(tmp_path / "out_custom.report.json"), encoding="utf-8"))
+    assert rep["target"]["width"] == 320
+    assert rep["target"]["height"] == 240
+    assert abs(rep["target"]["fps"] - 30.0) < 0.01
+    assert rep["target"]["fit"] == "crop"
+    assert rep["target"]["crop_anchor"] == "top"
+    assert rep["target"]["interp"] == "minterpolate"
+    info_out = jc.ffprobe(out_custom)
+    assert (info_out["width"], info_out["height"]) == (320, 240)
+    assert abs(info_out["fps"] - 30.0) < 0.1
+
+    # 2. Same resolution & same FPS, ONLY different frame counts -> NO prompt
+    s1 = str(tmp_path / "same_1.mp4")
+    s2 = str(tmp_path / "same_2.mp4")
+    _make_clip(s1, "red", frames=8, w=320, h=180, fps=24)
+    _make_clip(s2, "green", frames=18, w=320, h=180, fps=24)
+    out_same = str(tmp_path / "out_same.mp4")
+    r_same = _run_cli(
+        ["join", "--input", s1, s2, "--out", out_same, "--mode", "cut", "--lang", "en"],
+        stdin_text="",
+    )
+    assert r_same.returncode == 0, r_same.stderr + r_same.stdout
+    assert "choose target output resolution" not in r_same.stdout
+    assert "choose target output FPS" not in r_same.stdout
+
+    # 3. Non-interactive -y in cut/auto skips format prompt; explicit --width/--height/--fps also skips
+    out_yes = str(tmp_path / "out_yes.mp4")
+    r_yes = _run_cli(
+        ["join", "--input", c1, c2, "--out", out_yes, "--mode", "cut", "-y", "--lang", "en"],
+        stdin_text="",
+    )
+    assert r_yes.returncode == 0, r_yes.stderr + r_yes.stdout
+    assert "choose target output resolution" not in r_yes.stdout
+    assert "choose target output FPS" not in r_yes.stdout
+
+    # 4. EOF stdin without -y falls back safely to defaults (first clip 320x180 @ 24fps)
+    out_eof = str(tmp_path / "out_eof.mp4")
+    r_eof = _run_cli(
+        ["join", "--input", c1, c2, "--out", out_eof, "--mode", "cut", "--log", "--lang", "en"],
+        stdin_text="",
+    )
+    assert r_eof.returncode == 0, r_eof.stderr + r_eof.stdout
+    assert "EOF: using default resolution 320x180" in r_eof.stdout
+    rep_eof = json.load(open(str(tmp_path / "out_eof.report.json"), encoding="utf-8"))
+    assert (rep_eof["target"]["width"], rep_eof["target"]["height"]) == (320, 180)
+    assert abs(rep_eof["target"]["fps"] - 24.0) < 0.01
+    # 5. Fast unit checks on prompt_target_format edge cases (manual -y, explicit flags, RIFE choice, Russian prompt)
+    import unittest.mock as mock
+    infos_mix = [
+        {"width": 640, "height": 360, "fps": 24.0},
+        {"width": 1280, "height": 720, "fps": 30.0},
+    ]
+    # 5a. --mode manual -y still prompts; picking option 2 (1280x720), option 2 FPS (30), option 3 interp (rife)
+    a_man = argparse.Namespace(
+        width=None, height=None, fps=None, fps_pick="first",
+        fit="pad", interp="dup", fps_workflow=None, mode="manual",
+        interactive=False, overwrite=True,
+        _fps_pick_explicit=False, _fit_explicit=False, _interp_explicit=False,
+    )
+    answers_man = iter(["2", "2", "3"])
+    with mock.patch("builtins.input", side_effect=lambda _="": next(answers_man)):
+        w, h, fps_val = jc.prompt_target_format(infos_mix, a_man, jc.os.path.dirname(jc.__file__), lang="ru")
+    assert (w, h, fps_val) == (1280, 720, 30.0)
+    assert a_man.interp == "rife"
+    assert a_man.fps_workflow and a_man.fps_workflow.endswith("rife_fps_api.json")
+
+    # 5b. Explicit --width/--height skips resolution prompt, only asks FPS
+    a_fps_only = argparse.Namespace(
+        width=1920, height=1080, fps=None, fps_pick="first",
+        fit="pad", interp="dup", fps_workflow=None, mode="auto",
+        interactive=False, overwrite=False,
+        _fps_pick_explicit=False, _fit_explicit=False, _interp_explicit=False,
+    )
+    answers_fps = iter(["1"])
+    with mock.patch("builtins.input", side_effect=lambda _="": next(answers_fps)):
+        w, h, fps_val = jc.prompt_target_format(infos_mix, a_fps_only, jc.os.path.dirname(jc.__file__), lang="en")
+    assert (w, h, fps_val) == (1920, 1080, 24.0)
+def test_interp_film_and_content_cache(tmp_path):
+    """Supports --interp film via film_fps_api.json and caches VFI seams + FPS upscaling across partial clip rebuilds."""
+    import glob, socket, time, unittest.mock as mock, urllib.request
+
+    # 1. Interactive FPS dialog offers 4) film and selects film_fps_api.json
+    infos_mix = [
+        {"width": 320, "height": 180, "fps": 24.0},
+        {"width": 320, "height": 180, "fps": 48.0},
+    ]
+    a_film = argparse.Namespace(
+        width=None, height=None, fps=None, fps_pick="first",
+        fit="pad", interp="dup", fps_workflow=None, mode="auto",
+        interactive=False, overwrite=False,
+        _fps_pick_explicit=False, _fit_explicit=False, _interp_explicit=False,
+    )
+    ans = iter(["2", "4"])
+    with mock.patch("builtins.input", side_effect=lambda _="": next(ans)):
+        w, h, f_out = jc.prompt_target_format(infos_mix, a_film, jc.os.path.dirname(jc.__file__), lang="en")
+    assert (w, h, f_out) == (320, 180, 48.0)
+    assert a_film.interp == "film"
+    assert a_film.fps_workflow and a_film.fps_workflow.endswith("film_fps_api.json")
+
+    # 2. End-to-end 4-clip chain with mock_comfy: --interp film + --seam-vfi film + content cache
+    c1 = str(tmp_path / "v1.mp4")
+    c2 = str(tmp_path / "v2.mp4")
+    c3 = str(tmp_path / "v3.mp4")
+    c4 = str(tmp_path / "v4.mp4")
+    seam_vid = str(tmp_path / "seam_zone.mp4")
+    _make_clip(c1, "red", frames=6, w=320, h=180, fps=24)
+    _make_clip(c2, "green", frames=8, w=320, h=180, fps=24)
+    _make_clip(c3, "blue", frames=12, w=320, h=180, fps=48)
+    _make_clip(c4, "yellow", frames=10, w=320, h=180, fps=24)
+    _make_clip(seam_vid, "white", frames=30, w=320, h=180, fps=48)
+
+    comfy_in = tmp_path / "comfy_in"
+    comfy_in.mkdir()
+    mock_work = tmp_path / "mock_work"
+    mock_work.mkdir()
+
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+
+    proc = subprocess.Popen(
+        [
+            sys.executable, os.path.join(REPO, "mock_comfy.py"), str(port),
+            "--input-dir", str(comfy_in), "--seam-video", seam_vid,
+            "--work-dir", str(mock_work),
+        ],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    )
+    try:
+        for _ in range(30):
+            try:
+                urllib.request.urlopen(f"http://127.0.0.1:{port}/object_info/FILM%20VFI", timeout=1)
+                break
+            except Exception:
+                time.sleep(0.1)
+
+        out1 = str(tmp_path / "out1.mp4")
+        r1 = _run_cli([
+            "join", "--input", c1, c2, c3, c4, "--out", out1,
+            "--mode", "auto", "--seam-vfi", "film", "--seam-multiplier", "4",
+            "--interp", "film", "--fps", "48",
+            "--comfy-url", f"http://127.0.0.1:{port}",
+            "--comfy-input", str(comfy_in),
+            "--lang", "en", "--log", "-y",
+        ])
+        assert r1.returncode == 0, r1.stderr + r1.stdout
+        cache_dir = tmp_path / ".join_clips_cache"
+        assert cache_dir.is_dir()
+        fps_cached_1 = sorted(glob.glob(str(cache_dir / "fps_film_*.mp4")))
+        seam_cached_1 = sorted(glob.glob(str(cache_dir / "seam_*.mp4")))
+        assert len(fps_cached_1) == 3  # c1, c2, c4 were 24->48fps
+        assert len(seam_cached_1) == 3  # 3 seams
+        mock_after_r1 = len(os.listdir(mock_work))
+        assert mock_after_r1 == 3, f'mock_work={os.listdir(mock_work)}'
+
+        # Edit ONLY clip 4 (yellow -> magenta): c1, c2, c3 and seams 1 & 2 MUST hit cache!
+        _make_clip(c4, "magenta", frames=12, w=320, h=180, fps=24)
+        out2 = str(tmp_path / "out2.mp4")
+        r2 = _run_cli([
+            "join", "--input", c1, c2, c3, c4, "--out", out2,
+            "--mode", "auto", "--seam-vfi", "film", "--seam-multiplier", "4",
+            "--interp", "film", "--fps", "48",
+            "--comfy-url", f"http://127.0.0.1:{port}",
+            "--comfy-input", str(comfy_in),
+            "--lang", "en", "--log", "-y",
+        ])
+        assert r2.returncode == 0, r2.stderr + r2.stdout
+        assert r2.stdout.count("cache hit (film fps):") == 2  # c1 and c2
+        assert r2.stdout.count("cache hit (seam):") == 2      # seams 1 and 2
+        # Only 1 new film_fps chunk ran in mock_comfy (for edited c4)
+        assert len(os.listdir(mock_work)) == mock_after_r1 + 1
+        rep2 = json.load(open(str(tmp_path / "out2.report.json"), encoding="utf-8"))
+        assert rep2["target"]["interp"] == "film"
+        assert abs(rep2["target"]["fps"] - 48.0) < 0.01
+
+        # --no-cache skips reading cache even when nothing changed
+        out3 = str(tmp_path / "out3.mp4")
+        r3 = _run_cli([
+            "join", "--input", c1, c2, c3, c4, "--out", out3,
+            "--mode", "auto", "--seam-vfi", "film", "--seam-multiplier", "4",
+            "--interp", "film", "--fps", "48", "--no-cache",
+            "--comfy-url", f"http://127.0.0.1:{port}",
+            "--comfy-input", str(comfy_in),
+            "--lang", "en", "-y",
+        ])
+        assert r3.returncode == 0, r3.stderr + r3.stdout
+        assert "cache hit" not in r3.stdout
+    finally:
+        proc.terminate()
+        proc.wait(timeout=5)
+
+
+def _read_pixel_rgb(video_path, w, h, x, y):
+    raw = subprocess.check_output([
+        "ffmpeg", "-v", "error", "-i", video_path,
+        "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", "-",
+    ])
+    idx = (y * w + x) * 3
+    return raw[idx], raw[idx + 1], raw[idx + 2]
+
+
+def test_six_option_fit_and_propainter_outpaint(tmp_path):
+    """Covers pixel-gap detection (720x1310 vs 720x1280), 6-option fit dialog, crop anchors, blur borders, and ProPainterOutpaint cache/fallback."""
+    import glob, io, socket, time, unittest.mock as mock, urllib.request
+    from contextlib import redirect_stdout
+
+    # 1. Pixel-level discrepancy catches 720x1310 -> 720x1280 even when aspect delta < 0.02, and labels 'most clips'
+    st_small = jc._clip_fit_stats(720, 1310, 720, 1280)
+    assert st_small["pad_gap"] == 16
+    assert st_small["crop_cut"] == 30
+    assert st_small["crop_loss_pct"] < 8.0
+
+    infos_720 = [
+        {"width": 1080, "height": 1920, "fps": 24.0},
+        {"width": 720, "height": 1310, "fps": 24.0},
+        {"width": 720, "height": 1310, "fps": 24.0},
+        {"width": 720, "height": 1280, "fps": 24.0},
+    ]
+    a_pick = argparse.Namespace(
+        width=None, height=None, fps=None, fps_pick="first",
+        fit="pad", crop_anchor="center", outpaint_workflow=None,
+        interp="dup", fps_workflow=None, mode="auto",
+        interactive=False, overwrite=False,
+        _fps_pick_explicit=False, _fit_explicit=False,
+        _crop_anchor_explicit=False, _interp_explicit=False,
+    )
+    ans = iter(["3", "5"])  # choose 720x1280 + ProPainterOutpaint
+    buf = io.StringIO()
+    with redirect_stdout(buf), mock.patch("builtins.input", side_effect=lambda _="": next(ans)):
+        w, h, _fps = jc.prompt_target_format(infos_720, a_pick, REPO, lang="en")
+    out_txt = buf.getvalue()
+    assert (w, h) == (720, 1280)
+    assert "most clips" in out_txt
+    assert "Aspect ratios differ (pad bars up to" in out_txt
+    assert a_pick.fit == "outpaint"
+    assert a_pick.outpaint_workflow and a_pick.outpaint_workflow.endswith("propainter_outpaint_offload_api.json")
+
+    # 2. Crop anchor pixel test: top (red) vs bottom (blue) stacked 160x300 clip cropped to 160x200
+    stacked = str(tmp_path / "stacked_160x300.mp4")
+    subprocess.run([
+        "ffmpeg", "-y", "-v", "error",
+        "-f", "lavfi", "-i", "color=c=red:s=160x150:r=24:d=0.25",
+        "-f", "lavfi", "-i", "color=c=blue:s=160x150:r=24:d=0.25",
+        "-filter_complex", "[0:v][1:v]vstack=inputs=2",
+        "-c:v", "libx264", "-pix_fmt", "yuv420p", stacked,
+    ], check=True)
+    c_match = str(tmp_path / "match_160x200.mp4")
+    _make_clip(c_match, "green", frames=6, w=160, h=200, fps=24)
+
+    out_top = str(tmp_path / "out_top.mp4")
+    r_top = _run_cli([
+        "join", "--input", stacked, c_match, "--out", out_top,
+        "--width", "160", "--height", "200", "--fit", "crop", "--crop-anchor", "top",
+        "--mode", "cut", "-y", "--lang", "en",
+    ])
+    assert r_top.returncode == 0, r_top.stderr + r_top.stdout
+    rt, gt, bt = _read_pixel_rgb(out_top, 160, 200, 80, 100)
+    assert rt > 200 and bt < 50, f"top anchor should keep red at y=100, got {(rt, gt, bt)}"
+
+    out_bot = str(tmp_path / "out_bot.mp4")
+    r_bot = _run_cli([
+        "join", "--input", stacked, c_match, "--out", out_bot,
+        "--width", "160", "--height", "200", "--fit", "crop", "--crop-anchor", "bottom",
+        "--mode", "cut", "-y", "--lang", "en",
+    ])
+    assert r_bot.returncode == 0, r_bot.stderr + r_bot.stdout
+    rb, gb, bb = _read_pixel_rgb(out_bot, 160, 200, 80, 100)
+    assert bb > 200 and rb < 50, f"bottom anchor should keep blue at y=100, got {(rb, gb, bb)}"
+
+    out_ctr = str(tmp_path / "out_ctr.mp4")
+    r_ctr = _run_cli([
+        "join", "--input", stacked, c_match, "--out", out_ctr,
+        "--width", "160", "--height", "200", "--fit", "crop", "--crop-anchor", "center",
+        "--mode", "cut", "-y", "--lang", "en",
+    ])
+    assert r_ctr.returncode == 0, r_ctr.stderr + r_ctr.stdout
+    rc1, _, bc1 = _read_pixel_rgb(out_ctr, 160, 200, 80, 10)
+    rc2, _, bc2 = _read_pixel_rgb(out_ctr, 160, 200, 80, 190)
+    assert rc1 > 200 and bc2 > 200, f"center anchor expected red top & blue bottom: {(rc1, bc1)}, {(rc2, bc2)}"
+
+    # 3. Blur fit mode produces non-black blurred borders instead of black pad bars
+    green_narrow = str(tmp_path / "green_100x200.mp4")
+    _make_clip(green_narrow, "lime", frames=6, w=100, h=200, fps=24)
+    out_blur = str(tmp_path / "out_blur.mp4")
+    r_blur = _run_cli([
+        "join", "--input", green_narrow, c_match, "--out", out_blur,
+        "--width", "160", "--height", "200", "--fit", "blur",
+        "--mode", "cut", "-y", "--lang", "en",
+    ])
+    assert r_blur.returncode == 0, r_blur.stderr + r_blur.stdout
+    rb_edge, gb_edge, bb_edge = _read_pixel_rgb(out_blur, 160, 200, 8, 100)
+    assert gb_edge > 80, f"blur left border should be blurred green, not black: {(rb_edge, gb_edge, bb_edge)}"
+
+    # 4. Offline ComfyUI CPU fallback for --fit outpaint switches to blur
+    a_fb = argparse.Namespace(
+        comfy_url="http://127.0.0.1:9",
+        mode="cut", seam_vfi="none", interp="dup", fit="outpaint",
+        overwrite=False, interactive=False,
+    )
+    with mock.patch("builtins.input", return_value="1"):
+        jc.ensure_comfy_ready_or_prompt_cpu(a_fb)
+    assert a_fb.fit == "blur"
+
+    # 5. ProPainterOutpaint end-to-end with mock_comfy: runs ONLY on mismatched clip & hits cache on repeat
+    clip_mismatch = str(tmp_path / "mismatched_160x260.mp4")
+    clip_exact = str(tmp_path / "exact_160x300.mp4")
+    _make_clip(clip_mismatch, "orange", frames=6, w=160, h=260, fps=24)
+    _make_clip(clip_exact, "purple", frames=6, w=160, h=300, fps=24)
+
+    comfy_in = tmp_path / "comfy_in_op"
+    comfy_in.mkdir()
+    mock_work = tmp_path / "mock_work_op"
+    mock_work.mkdir()
+    seam_dummy = str(tmp_path / "seam_dummy.mp4")
+    _make_clip(seam_dummy, "white", frames=6, w=160, h=300, fps=24)
+
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+
+    proc = subprocess.Popen(
+        [
+            sys.executable, os.path.join(REPO, "mock_comfy.py"), str(port),
+            "--input-dir", str(comfy_in), "--seam-video", seam_dummy,
+            "--work-dir", str(mock_work),
+        ],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    )
+    try:
+        for _ in range(30):
+            try:
+                urllib.request.urlopen(f"http://127.0.0.1:{port}/object_info/ProPainterOutpaint", timeout=1)
+                break
+            except Exception:
+                time.sleep(0.1)
+
+        out_op1 = str(tmp_path / "out_op1.mp4")
+        r_op1 = _run_cli([
+            "join", "--input", clip_mismatch, clip_exact, "--out", out_op1,
+            "--width", "160", "--height", "300", "--fit", "outpaint",
+            "--mode", "cut", "--comfy-url", f"http://127.0.0.1:{port}",
+            "--comfy-input", str(comfy_in), "--lang", "en", "-y", "--log",
+        ])
+        assert r_op1.returncode == 0, r_op1.stderr + r_op1.stdout
+        info_op1 = jc.ffprobe(out_op1)
+        assert (info_op1["width"], info_op1["height"]) == (160, 300)
+        # Only clip_mismatch ran ProPainterOutpaint; clip_exact skipped it (pad_gap == 0)
+        assert len(os.listdir(mock_work)) == 1, f"mock_work={os.listdir(mock_work)}"
+        assert len(glob.glob(str(tmp_path / ".join_clips_cache" / "outpaint_*.mp4"))) == 1
+
+        out_op2 = str(tmp_path / "out_op2.mp4")
+        r_op2 = _run_cli([
+            "join", "--input", clip_mismatch, clip_exact, "--out", out_op2,
+            "--width", "160", "--height", "300", "--fit", "outpaint",
+            "--mode", "cut", "--comfy-url", f"http://127.0.0.1:{port}",
+            "--comfy-input", str(comfy_in), "--lang", "en", "-y",
+        ])
+        assert r_op2.returncode == 0, r_op2.stderr + r_op2.stdout
+        assert "cache hit (outpaint):" in r_op2.stdout
+        assert len(os.listdir(mock_work)) == 1
+    finally:
+        proc.terminate()
+        proc.wait(timeout=5)
+
+
+def test_comfy_health_and_step_crash_diagnostics(tmp_path):
+    """Detects live running process vs server crash vs node crash vs restarted/lost job, with exact step info."""
+    import base64, hashlib, io, socket, struct, threading, time, urllib.request
+    from contextlib import redirect_stdout
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    def _free_port():
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            return s.getsockname()[1]
+
+    def _wait_ready(port):
+        for _ in range(30):
+            try:
+                urllib.request.urlopen(f"http://127.0.0.1:{port}/system_stats", timeout=1)
+                return
+            except Exception:
+                time.sleep(0.05)
+
+    c_mis = str(tmp_path / "c_mis.mp4")
+    c_ok = str(tmp_path / "c_ok.mp4")
+    _make_clip(c_mis, "orange", frames=6, w=160, h=260, fps=24)
+    _make_clip(c_ok, "purple", frames=6, w=160, h=300, fps=24)
+    seam_dummy = str(tmp_path / "seam_dummy.mp4")
+    _make_clip(seam_dummy, "white", frames=6, w=160, h=300, fps=24)
+
+    fast_env = {"VIDEO_JOIN_COMFY_POLL": "0.1", "VIDEO_JOIN_COMFY_HEARTBEAT": "0.2"}
+
+    # 1. Process actively running (--delay 0.7) -> live heartbeat confirms server/process running and finishes
+    p1 = _free_port()
+    comfy_in_1 = tmp_path / "ci1"
+    comfy_in_1.mkdir()
+    mw1 = tmp_path / "mw1"
+    mw1.mkdir()
+    proc1 = subprocess.Popen([
+        sys.executable, os.path.join(REPO, "mock_comfy.py"), str(p1),
+        "--input-dir", str(comfy_in_1), "--seam-video", seam_dummy, "--work-dir", str(mw1),
+        "--delay", "0.7",
+    ], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:
+        _wait_ready(p1)
+        out_live = str(tmp_path / "out_live.mp4")
+        r_live = _run_cli([
+            "join", "--input", c_mis, c_ok, "--out", out_live,
+            "--width", "160", "--height", "300", "--fit", "outpaint",
+            "--mode", "cut", "--comfy-url", f"http://127.0.0.1:{p1}",
+            "--comfy-input", str(comfy_in_1), "--no-cache", "--lang", "en", "-y",
+        ], env_overrides=fast_env)
+        assert r_live.returncode == 0, r_live.stderr + r_live.stdout
+        assert "server OK (queue:" in r_live.stdout
+        assert "process running (" in r_live.stdout
+    finally:
+        proc1.terminate()
+        proc1.wait(timeout=5)
+
+    # 2. Node crash inside ComfyUI (--fail-node ProPainterOutpaintOffload) -> pinpoints exact workflow step & node
+    p2 = _free_port()
+    comfy_in_2 = tmp_path / "ci2"
+    comfy_in_2.mkdir()
+    proc2 = subprocess.Popen([
+        sys.executable, os.path.join(REPO, "mock_comfy.py"), str(p2),
+        "--input-dir", str(comfy_in_2), "--seam-video", seam_dummy,
+        "--fail-node", "ProPainterOutpaintOffload",
+    ], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:
+        _wait_ready(p2)
+        r_node_err = _run_cli([
+            "join", "--input", c_mis, c_ok, "--out", str(tmp_path / "out_node_err.mp4"),
+            "--width", "160", "--height", "300", "--fit", "outpaint",
+            "--mode", "cut", "--comfy-url", f"http://127.0.0.1:{p2}",
+            "--comfy-input", str(comfy_in_2), "--no-cache", "--lang", "en", "-y",
+        ], env_overrides=fast_env)
+        assert r_node_err.returncode != 0
+        combined = r_node_err.stdout + r_node_err.stderr
+        assert "step 2/3: node #2 (ProPainterOutpaintOffload)" in combined, combined
+        assert "Simulated crash in ProPainterOutpaintOffload" in combined, combined
+    finally:
+        proc2.terminate()
+        proc2.wait(timeout=5)
+
+    # 3. ComfyUI server process crashes mid-execution (--crash-after 0.25)
+    p3 = _free_port()
+    comfy_in_3 = tmp_path / "ci3"
+    comfy_in_3.mkdir()
+    proc3 = subprocess.Popen([
+        sys.executable, os.path.join(REPO, "mock_comfy.py"), str(p3),
+        "--input-dir", str(comfy_in_3), "--seam-video", seam_dummy,
+        "--crash-after", "0.25",
+    ], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:
+        _wait_ready(p3)
+        r_crash = _run_cli([
+            "join", "--input", c_mis, c_ok, "--out", str(tmp_path / "out_crash.mp4"),
+            "--width", "160", "--height", "300", "--fit", "outpaint",
+            "--mode", "cut", "--comfy-url", f"http://127.0.0.1:{p3}",
+            "--comfy-input", str(comfy_in_3), "--no-cache", "--lang", "en", "-y",
+        ], env_overrides=fast_env)
+        assert r_crash.returncode != 0
+        combined_c = r_crash.stdout + r_crash.stderr
+        assert "ComfyUI server crashed or stopped responding" in combined_c, combined_c
+    finally:
+        if proc3.poll() is None:
+            proc3.terminate()
+            proc3.wait(timeout=5)
+
+    # 4. ComfyUI restarted / lost job (--drop-job) -> fails fast without hanging until 3600s timeout
+    p4 = _free_port()
+    comfy_in_4 = tmp_path / "ci4"
+    comfy_in_4.mkdir()
+    proc4 = subprocess.Popen([
+        sys.executable, os.path.join(REPO, "mock_comfy.py"), str(p4),
+        "--input-dir", str(comfy_in_4), "--seam-video", seam_dummy,
+        "--drop-job",
+    ], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:
+        _wait_ready(p4)
+        r_drop = _run_cli([
+            "join", "--input", c_mis, c_ok, "--out", str(tmp_path / "out_drop.mp4"),
+            "--width", "160", "--height", "300", "--fit", "outpaint",
+            "--mode", "cut", "--comfy-url", f"http://127.0.0.1:{p4}",
+            "--comfy-input", str(comfy_in_4), "--no-cache", "--lang", "en", "-y",
+        ], env_overrides=fast_env)
+        assert r_drop.returncode != 0
+        combined_d = r_drop.stdout + r_drop.stderr
+        assert "restarted or dropped the job" in combined_d, combined_d
+    finally:
+        proc4.terminate()
+        proc4.wait(timeout=5)
+
+    # 5. Live WebSocket step tracking + server death mid-node #14 reports exact step & progress [7/20]
+    def _ws_frame(text_str):
+        data = text_str.encode("utf-8")
+        if len(data) < 126:
+            return bytes([0x81, len(data)]) + data
+        return bytes([0x81, 126]) + struct.pack("!H", len(data)) + data
+
+    ws_pid = "ws-crash-pid-1"
+    ws_ready_ev = threading.Event()
+    ws_srv_holder = {}
+
+    class WsCrashHandler(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+        def do_POST(self):
+            ln = int(self.headers.get("Content-Length", 0))
+            _ = self.rfile.read(ln) if ln else b""
+            body = json.dumps({"prompt_id": ws_pid, "number": 1, "node_errors": {}}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            ws_ready_ev.set()
+        def do_GET(self):
+            if self.path.startswith("/ws"):
+                ws_key = self.headers.get("Sec-WebSocket-Key", "")
+                accept = base64.b64encode(
+                    hashlib.sha1((ws_key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode("ascii")).digest()
+                ).decode("ascii")
+                self.send_response(101, "Switching Protocols")
+                self.send_header("Upgrade", "websocket")
+                self.send_header("Connection", "Upgrade")
+                self.send_header("Sec-WebSocket-Accept", accept)
+                self.end_headers()
+                ws_ready_ev.wait(timeout=5)
+                events = [
+                    {"type": "execution_start", "data": {"prompt_id": ws_pid}},
+                    {"type": "executing", "data": {"prompt_id": ws_pid, "node": "1"}},
+                    {"type": "executing", "data": {"prompt_id": ws_pid, "node": "14"}},
+                    {"type": "progress", "data": {"prompt_id": ws_pid, "node": "14", "value": 7, "max": 20}},
+                ]
+                for ev in events:
+                    self.wfile.write(_ws_frame(json.dumps(ev)))
+                    self.wfile.flush()
+                    time.sleep(0.05)
+                time.sleep(0.15)
+                threading.Thread(target=ws_srv_holder["srv"].shutdown, daemon=True).start()
+                return
+            if self.path.startswith("/system_stats"):
+                body = b'{"system": {"comfyui_version": "ws-test"}}'
+            elif self.path.startswith("/queue"):
+                body = json.dumps({"queue_running": [[1, ws_pid, {}]], "queue_pending": []}).encode("utf-8")
+            else:
+                body = b"{}"
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    p5 = _free_port()
+    srv5 = ThreadingHTTPServer(("127.0.0.1", p5), WsCrashHandler)
+    ws_srv_holder["srv"] = srv5
+    t5 = threading.Thread(target=srv5.serve_forever, daemon=True)
+    t5.start()
+    try:
+        prompt_sample = {
+            "1": {"class_type": "VHS_LoadVideo", "inputs": {}},
+            "14": {"class_type": "ProPainterOutpaint", "inputs": {"image": ["1", 0]}},
+            "25": {"class_type": "VHS_VideoCombine", "inputs": {"images": ["14", 0]}},
+        }
+        jc.set_runtime_lang("en")
+        buf_ws = io.StringIO()
+        try:
+            with redirect_stdout(buf_ws):
+                try:
+                    jc.comfy_submit_and_wait(
+                        prompt_sample, f"http://127.0.0.1:{p5}",
+                        timeout=10, label="outpaint",
+                        poll_interval=0.1, progress_interval=0.2,
+                    )
+                    raise AssertionError("Expected ComfyUIError when WS/HTTP server crashed")
+                except jc.ComfyUIError as err:
+                    assert err.reason == "server_down", f"got {err.reason}: {err}"
+                    assert "step 2/3: node #14 (ProPainterOutpaint) [7/20]" in str(err), str(err)
+        finally:
+            pass
+    finally:
+        srv5.shutdown()
+        srv5.server_close()
+
+
+def test_vhs_batch_manager_multi_prompt_tracking(tmp_path):
+    """Verifies VHS_BatchManager multi-prompt_id tracking for any custom batched outpaint workflow."""
+    import base64, hashlib, io, socket, struct, threading, time, urllib.request
+    from contextlib import redirect_stdout
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    # 1. Construct a custom VHS_BatchManager workflow on top of fit_outpaint_api.json
+    wf = json.load(open(os.path.join(REPO, "fit_outpaint_api.json"), encoding="utf-8"))
+    assert "4" not in wf and wf["2"]["class_type"] == "ProPainterOutpaint"
+    wf["4"] = {"class_type": "VHS_BatchManager", "inputs": {"frames_per_batch": 40, "context_options": 0}}
+    wf["1"]["inputs"]["meta_batch"] = ["4", 0]
+    wf["3"]["inputs"]["meta_batch"] = ["4", 0]
+    batch_wf_path = str(tmp_path / "batch_outpaint_api.json")
+    with open(batch_wf_path, "w", encoding="utf-8") as bf:
+        json.dump(wf, bf, indent=2)
+
+    def _free_port():
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            return s.getsockname()[1]
+
+    def _wait_ready(port):
+        for _ in range(30):
+            try:
+                urllib.request.urlopen(f"http://127.0.0.1:{port}/system_stats", timeout=1)
+                return
+            except Exception:
+                time.sleep(0.05)
+
+    c_mis = str(tmp_path / "b_mis.mp4")
+    c_ok = str(tmp_path / "b_ok.mp4")
+    _make_clip(c_mis, "orange", frames=6, w=160, h=260, fps=24)
+    _make_clip(c_ok, "purple", frames=6, w=160, h=300, fps=24)
+    seam_dummy = str(tmp_path / "b_seam.mp4")
+    _make_clip(seam_dummy, "white", frames=6, w=160, h=300, fps=24)
+    fast_env = {"VIDEO_JOIN_COMFY_POLL": "0.1", "VIDEO_JOIN_COMFY_HEARTBEAT": "0.2"}
+
+    # 2. Multi-batch HTTP execution (3 sequential prompt_ids) -> waits for batch 3 final video
+    p1 = _free_port()
+    ci1 = tmp_path / "ci_b1"
+    ci1.mkdir()
+    mw1 = tmp_path / "mw_b1"
+    mw1.mkdir()
+    proc1 = subprocess.Popen([
+        sys.executable, os.path.join(REPO, "mock_comfy.py"), str(p1),
+        "--input-dir", str(ci1), "--seam-video", seam_dummy, "--work-dir", str(mw1),
+        "--batch-chunks", "3", "--delay", "0.15",
+    ], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:
+        _wait_ready(p1)
+        out_b1 = str(tmp_path / "out_batch_ok.mp4")
+        r_b1 = _run_cli([
+            "join", "--input", c_mis, c_ok, "--out", out_b1,
+            "--width", "160", "--height", "300", "--fit", "outpaint",
+            "--outpaint-workflow", batch_wf_path,
+            "--mode", "cut", "--comfy-url", f"http://127.0.0.1:{p1}",
+            "--comfy-input", str(ci1), "--no-cache", "--lang", "en", "-y",
+        ], env_overrides=fast_env)
+        assert r_b1.returncode == 0, r_b1.stderr + r_b1.stdout
+        assert "batch 1 finished, continuing batch 2" in r_b1.stdout
+        assert "batch 2 finished, continuing batch 3" in r_b1.stdout
+        info_out = jc.ffprobe(out_b1)
+        assert (info_out["width"], info_out["height"]) == (160, 300)
+    finally:
+        proc1.terminate()
+        proc1.wait(timeout=5)
+
+    # 3. Node failure on batch 2 pinpoints batch 2 + step 3/4: node #2 (ProPainterOutpaint)
+    p2 = _free_port()
+    ci2 = tmp_path / "ci_b2"
+    ci2.mkdir()
+    proc2 = subprocess.Popen([
+        sys.executable, os.path.join(REPO, "mock_comfy.py"), str(p2),
+        "--input-dir", str(ci2), "--seam-video", seam_dummy,
+        "--batch-chunks", "3", "--delay", "0.1", "--fail-node", "ProPainterOutpaint", "--fail-batch", "2",
+    ], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:
+        _wait_ready(p2)
+        r_b2 = _run_cli([
+            "join", "--input", c_mis, c_ok, "--out", str(tmp_path / "out_b2_fail.mp4"),
+            "--width", "160", "--height", "300", "--fit", "outpaint",
+            "--outpaint-workflow", batch_wf_path,
+            "--mode", "cut", "--comfy-url", f"http://127.0.0.1:{p2}",
+            "--comfy-input", str(ci2), "--no-cache", "--lang", "en", "-y",
+        ], env_overrides=fast_env)
+        assert r_b2.returncode != 0
+        comb2 = r_b2.stdout + r_b2.stderr
+        assert "batch 2" in comb2, comb2
+        assert "step 3/4: node #2 (ProPainterOutpaint)" in comb2, comb2
+    finally:
+        proc2.terminate()
+        proc2.wait(timeout=5)
+
+    # 4. WebSocket multi-batch handoff (pid_b1 -> pid_b2) returns pid_b2 final output
+    def _ws_frame(text_str):
+        data = text_str.encode("utf-8")
+        if len(data) < 126:
+            return bytes([0x81, len(data)]) + data
+        return bytes([0x81, 126]) + struct.pack("!H", len(data)) + data
+
+    pid_b1 = "ws-batch-1"
+    pid_b2 = "ws-batch-2"
+    ready_ev = threading.Event()
+    hist_state = {}
+
+    class WsBatchHandler(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+        def do_POST(self):
+            ln = int(self.headers.get("Content-Length", 0))
+            _ = self.rfile.read(ln) if ln else b""
+            body = json.dumps({"prompt_id": pid_b1, "number": 1, "node_errors": {}}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            ready_ev.set()
+        def do_GET(self):
+            if self.path.startswith("/ws"):
+                ws_key = self.headers.get("Sec-WebSocket-Key", "")
+                accept = base64.b64encode(
+                    hashlib.sha1((ws_key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode("ascii")).digest()
+                ).decode("ascii")
+                self.send_response(101, "Switching Protocols")
+                self.send_header("Upgrade", "websocket")
+                self.send_header("Connection", "Upgrade")
+                self.send_header("Sec-WebSocket-Accept", accept)
+                self.end_headers()
+                ready_ev.wait(timeout=5)
+                # Batch 1 finishes with empty outputs
+                for ev in (
+                    {"type": "execution_start", "data": {"prompt_id": pid_b1}},
+                    {"type": "executing", "data": {"prompt_id": pid_b1, "node": "2"}},
+                    {"type": "executing", "data": {"prompt_id": pid_b1, "node": None}},
+                ):
+                    self.wfile.write(_ws_frame(json.dumps(ev)))
+                    self.wfile.flush()
+                    time.sleep(0.05)
+                hist_state[pid_b1] = {"outputs": {"3": {"gifs": []}}}
+                time.sleep(0.15)
+                # Batch 2 runs and finishes with final file
+                for ev in (
+                    {"type": "execution_start", "data": {"prompt_id": pid_b2}},
+                    {"type": "executing", "data": {"prompt_id": pid_b2, "node": "2"}},
+                    {"type": "executing", "data": {"prompt_id": pid_b2, "node": None}},
+                ):
+                    self.wfile.write(_ws_frame(json.dumps(ev)))
+                    self.wfile.flush()
+                    time.sleep(0.05)
+                hist_state[pid_b2] = {"outputs": {"3": {"gifs": [
+                    {"filename": "final_batched.mp4", "subfolder": "", "type": "output"}
+                ]}}}
+                time.sleep(1.0)
+                return
+            if self.path.startswith("/history/"):
+                req_pid = self.path.rsplit("/", 1)[-1]
+                ent = hist_state.get(req_pid)
+                body = json.dumps({req_pid: ent} if ent else {}).encode("utf-8")
+            elif self.path.startswith("/history"):
+                body = json.dumps(hist_state).encode("utf-8")
+            elif self.path.startswith("/queue"):
+                body = json.dumps({"queue_running": [[1, pid_b1, {}]] if pid_b1 not in hist_state else [[2, pid_b2, {}]], "queue_pending": []}).encode("utf-8")
+            elif self.path.startswith("/system_stats"):
+                body = b'{"system": {"comfyui_version": "ws-batch"}}'
+            else:
+                body = b"{}"
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    p3 = _free_port()
+    srv3 = ThreadingHTTPServer(("127.0.0.1", p3), WsBatchHandler)
+    threading.Thread(target=srv3.serve_forever, daemon=True).start()
+    try:
+        wf_batch = json.load(open(batch_wf_path, encoding="utf-8"))
+        jc.set_runtime_lang("en")
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            oname, _sub, _tp = jc.comfy_submit_and_wait(
+                wf_batch, f"http://127.0.0.1:{p3}", timeout=10,
+                label="outpaint", poll_interval=0.1, progress_interval=0.2,
+            )
+        assert oname == "final_batched.mp4"
+    finally:
+        srv3.shutdown()
+        srv3.server_close()
+
+
+def test_offload_node_fixes_and_rife_cache_with_outpaint(tmp_path):
+    """Tests propainter_offload_node.py fixes (chunk tail>=2, 5D cat masks, _unpark in _run_single),
+    stock fallback when ProPainterOutpaintOffload is missing, and RIFE + Outpaint cache hits."""
+    import contextlib, glob, importlib.util, io, socket, time, types, urllib.request
+    from unittest import mock
+    from contextlib import redirect_stdout
+
+    # 1. Verify offload workflow JSON files
+    api_wf = json.load(open(os.path.join(REPO, "propainter_outpaint_offload_api.json"), encoding="utf-8"))
+    assert api_wf["2"]["class_type"] == "ProPainterOutpaintOffload"
+    assert api_wf["2"]["inputs"]["offload_mode"] == "chunked+park"
+    assert api_wf["2"]["inputs"]["chunk_size"] == 10
+    assert api_wf["2"]["inputs"]["chunk_overlap"] == 2
+    assert api_wf["2"]["inputs"]["subvideo_length"] == 10
+    assert api_wf["2"]["inputs"]["neighbor_length"] == 6
+    assert api_wf["2"]["inputs"]["flow_scale"] == 0.5
+    assert api_wf["2"]["inputs"]["model_cache"] is True
+
+    safe_wf = json.load(open(os.path.join(REPO, "propainter_outpaint_offload_safe.json"), encoding="utf-8"))
+    op_nodes = [n for n in safe_wf.get("nodes", []) if n.get("type") == "ProPainterOutpaintOffload"]
+    assert len(op_nodes) == 1
+    assert "chunked+park" in op_nodes[0].get("widgets_values", [])
+
+    # 2. Unit test propainter_offload_node.py chunked overlap, >=2-frame tail clamp, 5D mask shape, and _unpark_models
+    class FakeArr:
+        def __init__(self, shape, data=None):
+            self.shape = tuple(shape)
+            self._data = data
+        def astype(self, _dt):
+            return self
+        def __mul__(self, other):
+            return self
+        def __add__(self, other):
+            return self
+
+    class FakeTensor:
+        def __init__(self, shape, device="cpu"):
+            self.shape = tuple(shape)
+            self.device = device
+        def __gt__(self, _val):
+            return FakeTensor(self.shape, self.device)
+        def to(self, *args, **kwargs):
+            return FakeTensor(self.shape, self.device)
+        def cpu(self):
+            return FakeTensor(self.shape, "cpu")
+        def float(self):
+            return FakeTensor(self.shape, self.device)
+        def half(self):
+            return FakeTensor(self.shape, self.device)
+        def unsqueeze(self, dim):
+            s = list(self.shape)
+            d = dim if dim >= 0 else len(s) + 1 + dim
+            s.insert(d, 1)
+            return FakeTensor(tuple(s), self.device)
+        def reshape(self, *shape):
+            return FakeTensor(shape, self.device)
+        def __imul__(self, _other):
+            return self
+        def __setitem__(self, _key, _val):
+            return None
+        def __getitem__(self, key):
+            if isinstance(key, tuple):
+                new_shape = []
+                for idx, sz in zip(key, self.shape):
+                    if isinstance(idx, int):
+                        continue
+                    if isinstance(idx, slice):
+                        start, stop, step = idx.indices(sz)
+                        new_shape.append(max(0, len(range(start, stop, step))))
+                    else:
+                        new_shape.append(sz)
+                if len(key) < len(self.shape):
+                    new_shape.extend(self.shape[len(key):])
+                return FakeTensor(tuple(new_shape), self.device)
+            return self
+
+    fake_np = types.ModuleType("numpy")
+    fake_np.float32 = float
+    fake_np.uint8 = int
+    fake_np.clip = lambda a, lo, hi: a
+
+    fake_torch = types.ModuleType("torch")
+    fake_torch.uint8 = "uint8"
+    fake_torch.device = lambda s: types.SimpleNamespace(type=str(s).split(":")[0])
+    fake_torch.cuda = types.SimpleNamespace(
+        is_available=lambda: False,
+        empty_cache=lambda: None,
+        reset_peak_memory_stats=lambda: None,
+        max_memory_allocated=lambda: 0,
+    )
+    fake_torch.no_grad = contextlib.nullcontext
+    fake_torch.cat = lambda parts, dim=0: FakeTensor(
+        tuple(
+            sum(p.shape[dim] for p in parts) if i == dim else parts[0].shape[i]
+            for i in range(len(parts[0].shape))
+        )
+    )
+    fake_torch_nn = types.ModuleType("torch.nn")
+    fake_torch_nn_F = types.ModuleType("torch.nn.functional")
+    fake_torch_nn_F.interpolate = lambda x, size=None, mode=None, align_corners=False: FakeTensor(
+        (x.shape[0], x.shape[1], size[0], size[1]), x.device
+    )
+    fake_torch_nn.functional = fake_torch_nn_F
+    fake_torch.nn = fake_torch_nn
+
+    with mock.patch.dict(sys.modules, {
+        "numpy": fake_np,
+        "torch": fake_torch,
+        "torch.nn": fake_torch_nn,
+        "torch.nn.functional": fake_torch_nn_F,
+    }):
+        spec = importlib.util.spec_from_file_location(
+            "propainter_offload_node_test",
+            os.path.join(REPO, "propainter_offload_node.py"),
+        )
+        pon = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(pon)
+
+        seen_chunks = []
+
+        class FakePPInfer:
+            class ProPainterConfig:
+                def __init__(self, ref_s, neigh, sub, raft_i, fp16, length, dev, out_sz):
+                    self.video_length = length
+                    self.subvideo_length = sub
+                    self.use_half = False
+                    seen_chunks.append(length)
+            @staticmethod
+            def compute_flow(_m, frames, cfg):
+                b, t, _, h, w = frames.shape
+                return FakeTensor((b, max(1, t - 1), 2, h, w)), FakeTensor((b, max(1, t - 1), 2, h, w))
+            @staticmethod
+            def complete_flow(_m, flows, _fm, _sub):
+                return flows
+            @staticmethod
+            def image_propagation(_m, frames, _md, _flows, _cfg):
+                return frames, FakeTensor(frames.shape)
+            @staticmethod
+            def feature_propagation(_m, uf, _um, _md, _fl, orig, _cfg):
+                return [FakeArr((64, 64, 3)) for _ in range(orig.shape[1])]
+
+        class FakePPImg:
+            @staticmethod
+            def extrapolation(frames, _cfg):
+                n = len(frames)
+                return list(frames), [None] * n, [None] * n
+            @staticmethod
+            def prepare_frames_and_masks_for_outpaint(pf, _pfm, _pmd, dev):
+                t = len(pf)
+                return (
+                    FakeTensor((1, t, 3, 64, 64), dev),
+                    FakeTensor((1, t, 1, 64, 64), dev),
+                    FakeTensor((1, t, 1, 64, 64), dev),
+                    FakeTensor((1, t, 3, 64, 64), dev),
+                )
+            @staticmethod
+            def handle_output(merged, flow_masks, masks_dilated):
+                return merged, flow_masks, masks_dilated
+
+        class FakeModel:
+            def __init__(self):
+                self.device = fake_torch.device("cpu")
+            def to(self, dev):
+                self.device = dev
+
+        models = types.SimpleNamespace(
+            raft_model=FakeModel(),
+            flow_model=FakeModel(),
+            inpaint_model=FakeModel(),
+        )
+        img_cfg = types.SimpleNamespace(outpaint_size=(64, 64))
+        node = pon.ProPainterOutpaintOffload()
+
+        # video_length=17, chunk_size=12, overlap=4 -> step=8:
+        # chunks: [0..12] (12 frames), [8..17] (9 frames) or if video_length=9, chunk_size=12:
+        # specifically test 1-frame tail trap: video_length=17, chunk_size=12, overlap=4 -> wait:
+        # start=0 -> 0..12, start=8 -> 8..17. Try video_length=9, chunk_size=10? No, step=chunk_size-overlap:
+        # video_length=9, chunk_size=8, overlap=0 -> step=8 -> start=8 has 1 frame left -> clamped to start=7 (2 frames)!
+        seen_chunks.clear()
+        frames_9 = [FakeArr((64, 64, 3)) for _ in range(9)]
+        out_frames, out_masks = node._run_chunked(
+            models, FakePPInfer, FakePPImg, frames_9, img_cfg,
+            ref_stride=10, neighbor_length=10, subvideo_length=80, raft_iter=20,
+            fp16="disable", device=fake_torch.device("cpu"),
+            chunk_size=8, overlap=0, flow_scale=1.0, park=False,
+        )
+        assert all(c >= 2 for c in seen_chunks), f"1-frame tail crash regression: {seen_chunks}"
+        assert seen_chunks == [8, 2], f"expected [8, 2], got {seen_chunks}"
+        assert len(out_frames) == 9
+        assert out_masks.shape == (1, 9, 1, 64, 64), f"expected 5D mask (1,9,1,64,64), got {out_masks.shape}"
+
+        # Also test with overlap (chunk_size=8, overlap=3, video_length=12 -> [0..8], [5..12] -> total 12 frames, no duplicates)
+        seen_chunks.clear()
+        frames_12 = [FakeArr((64, 64, 3)) for _ in range(12)]
+        out_f12, out_m12 = node._run_chunked(
+            models, FakePPInfer, FakePPImg, frames_12, img_cfg,
+            ref_stride=10, neighbor_length=10, subvideo_length=80, raft_iter=20,
+            fp16="disable", device=fake_torch.device("cpu"),
+            chunk_size=8, overlap=3, flow_scale=1.0, park=False,
+        )
+        assert len(out_f12) == 12
+        assert out_m12.shape == (1, 12, 1, 64, 64), f"overlap duplication bug: {out_m12.shape}"
+
+        # Verify _run_single calls _unpark_models when models were parked on CPU
+        cuda_dev = fake_torch.device("cuda")
+        node._run_single(
+            models, FakePPInfer, FakePPImg, frames_9, img_cfg,
+            ref_stride=10, neighbor_length=10, subvideo_length=80, raft_iter=20,
+            fp16="disable", device=cuda_dev, flow_scale=1.0,
+        )
+        assert models.raft_model.device.type == "cuda"
+        assert models.flow_model.device.type == "cuda"
+        assert models.inpaint_model.device.type == "cuda"
+
+    # 3. Stock fallback when mock_comfy runs with --no-offload-node
+    def _free_port():
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            return s.getsockname()[1]
+
+    c_mis = str(tmp_path / "rc_mis.mp4")
+    c_ok = str(tmp_path / "rc_ok.mp4")
+    _make_clip(c_mis, "orange", frames=6, w=160, h=260, fps=24)
+    _make_clip(c_ok, "purple", frames=6, w=160, h=300, fps=24)
+    seam_dummy = str(tmp_path / "rc_seam.mp4")
+    _make_clip(seam_dummy, "white", frames=6, w=160, h=300, fps=24)
+
+    p_no_off = _free_port()
+    ci_no_off = tmp_path / "ci_no_off"
+    ci_no_off.mkdir()
+    mw_no_off = tmp_path / "mw_no_off"
+    mw_no_off.mkdir()
+    proc_no_off = subprocess.Popen([
+        sys.executable, os.path.join(REPO, "mock_comfy.py"), str(p_no_off),
+        "--input-dir", str(ci_no_off), "--seam-video", seam_dummy,
+        "--work-dir", str(mw_no_off), "--no-offload-node",
+    ], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:
+        for _ in range(30):
+            try:
+                urllib.request.urlopen(f"http://127.0.0.1:{p_no_off}/system_stats", timeout=1)
+                break
+            except Exception:
+                time.sleep(0.05)
+        jc.set_runtime_lang("en")
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            node_name, _oi = jc.check_outpaint_node(f"http://127.0.0.1:{p_no_off}")
+        assert node_name == "ProPainterOutpaint", node_name
+        assert "ProPainterOutpaintOffload not installed" in buf.getvalue(), buf.getvalue()
+
+        r_fb = _run_cli([
+            "join", "--input", c_mis, c_ok, "--out", str(tmp_path / "out_stock_fb.mp4"),
+            "--width", "160", "--height", "300", "--fit", "outpaint",
+            "--mode", "cut", "--comfy-url", f"http://127.0.0.1:{p_no_off}",
+            "--comfy-input", str(ci_no_off), "--no-cache", "--lang", "en", "-y",
+        ])
+        assert r_fb.returncode == 0, r_fb.stderr + r_fb.stdout
+        assert "ProPainterOutpaintOffload not installed" in r_fb.stdout
+    finally:
+        proc_no_off.terminate()
+        proc_no_off.wait(timeout=5)
+
+    # 4. End-to-end RIFE + ProPainterOutpaintOffload cache verification:
+    # Run 1 builds both outpaint_*.mp4 and fps_rife_*.mp4 caches; Run 2 hits BOTH!
+    p_cache = _free_port()
+    ci_cache = tmp_path / "ci_cache"
+    ci_cache.mkdir()
+    mw_cache = tmp_path / "mw_cache"
+    mw_cache.mkdir()
+    out_r1 = str(tmp_path / "out_rife_op_1.mp4")
+    out_r2 = str(tmp_path / "out_rife_op_2.mp4")
+    proc_c = subprocess.Popen([
+        sys.executable, os.path.join(REPO, "mock_comfy.py"), str(p_cache),
+        "--input-dir", str(ci_cache), "--seam-video", seam_dummy,
+        "--work-dir", str(mw_cache),
+    ], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:
+        for _ in range(30):
+            try:
+                urllib.request.urlopen(f"http://127.0.0.1:{p_cache}/system_stats", timeout=1)
+                break
+            except Exception:
+                time.sleep(0.05)
+
+        r1 = _run_cli([
+            "join", "--input", c_mis, c_ok, "--out", out_r1,
+            "--width", "160", "--height", "300", "--fit", "outpaint",
+            "--fps", "48", "--interp", "rife",
+            "--mode", "cut", "--comfy-url", f"http://127.0.0.1:{p_cache}",
+            "--comfy-input", str(ci_cache), "--lang", "en", "-y",
+        ])
+        assert r1.returncode == 0, r1.stderr + r1.stdout
+        assert jc.ffprobe(out_r1)["fps"] == 48.0
+        op_cached = glob.glob(str(tmp_path / ".join_clips_cache" / "outpaint_*.mp4"))
+        rife_cached = glob.glob(str(tmp_path / ".join_clips_cache" / "fps_rife_*.mp4"))
+        assert len(op_cached) == 1, f"expected 1 outpaint cache, got {op_cached}"
+        assert len(rife_cached) == 2, f"expected 2 rife fps caches, got {rife_cached}"
+        work_count_after_run1 = len(os.listdir(mw_cache))
+        assert work_count_after_run1 > 0
+
+        r2 = _run_cli([
+            "join", "--input", c_mis, c_ok, "--out", out_r2,
+            "--width", "160", "--height", "300", "--fit", "outpaint",
+            "--fps", "48", "--interp", "rife",
+            "--mode", "cut", "--comfy-url", f"http://127.0.0.1:{p_cache}",
+            "--comfy-input", str(ci_cache), "--lang", "en", "-y",
+        ])
+        assert r2.returncode == 0, r2.stderr + r2.stdout
+        assert "cache hit (outpaint):" in r2.stdout, r2.stdout
+        assert r2.stdout.count("cache hit (rife fps):") == 2, r2.stdout
+        assert len(os.listdir(mw_cache)) == work_count_after_run1
+    finally:
+        proc_c.terminate()
+        proc_c.wait(timeout=5)
+
+
+def test_deform_conv2d_cpu_fallback_and_legacy_layout(tmp_path):
+    """Verifies automatic CPU fallback when torchvision::deform_conv2d lacks CUDA kernel,
+    plus clean active root vs legacy/ directory layout."""
+    import contextlib, importlib.util, io, types
+    from contextlib import redirect_stdout
+    from unittest import mock
+
+    class CudaAwareTensor:
+        def __init__(self, shape, device="cuda", dtype="float16"):
+            self.shape = tuple(shape)
+            self.device = types.SimpleNamespace(type=device)
+            self.dtype = dtype
+        def detach(self):
+            return self
+        def to(self, device=None, dtype=None):
+            d = device.type if hasattr(device, "type") else (device or self.device.type)
+            dt = dtype or self.dtype
+            return CudaAwareTensor(self.shape, device=d, dtype=dt)
+
+    fake_np = types.ModuleType("numpy")
+    fake_np.float32 = float
+    fake_np.uint8 = int
+    fake_np.clip = lambda a, lo, hi: a
+
+    fake_torch = types.ModuleType("torch")
+    fake_torch.uint8 = "uint8"
+    fake_torch.float16 = "float16"
+    fake_torch.bfloat16 = "bfloat16"
+    fake_torch.float32 = "float32"
+    fake_torch.device = lambda s: types.SimpleNamespace(type=str(s).split(":")[0])
+    fake_torch.cuda = types.SimpleNamespace(
+        is_available=lambda: True,
+        empty_cache=lambda: None,
+        reset_peak_memory_stats=lambda: None,
+        max_memory_allocated=lambda: 0,
+    )
+    fake_torch.no_grad = contextlib.nullcontext
+    fake_torch_nn = types.ModuleType("torch.nn")
+    fake_torch_nn_F = types.ModuleType("torch.nn.functional")
+    fake_torch_nn.functional = fake_torch_nn_F
+    fake_torch.nn = fake_torch_nn
+
+    calls = []
+
+    def fake_orig_deform_conv2d(inp, offset, weight, bias=None, stride=(1, 1), padding=(0, 0), dilation=(1, 1), mask=None):
+        calls.append((inp.device.type, inp.dtype))
+        if inp.device.type != "cpu":
+            raise NotImplementedError(
+                "Could not run 'torchvision::deform_conv2d' with arguments from the 'CUDA' backend."
+            )
+        if inp.dtype != "float32":
+            raise RuntimeError("CPU kernel expects float32")
+        return CudaAwareTensor(inp.shape, device="cpu", dtype=inp.dtype)
+
+    fake_tv = types.ModuleType("torchvision")
+    fake_tv_ops = types.ModuleType("torchvision.ops")
+    fake_tv_dc = types.ModuleType("torchvision.ops.deform_conv")
+    fake_tv_ops.deform_conv2d = fake_orig_deform_conv2d
+    fake_tv_dc.deform_conv2d = fake_orig_deform_conv2d
+    fake_tv.ops = fake_tv_ops
+
+    # Simulate a propainter module already imported BEFORE propainter_offload_node.py
+    fake_pp_mod = types.ModuleType("ComfyUI_ProPainter_Nodes.model.propainter")
+    fake_pp_mod.deform_conv2d = fake_orig_deform_conv2d
+
+    with mock.patch.dict(sys.modules, {
+        "numpy": fake_np,
+        "torch": fake_torch,
+        "torch.nn": fake_torch_nn,
+        "torch.nn.functional": fake_torch_nn_F,
+        "torchvision": fake_tv,
+        "torchvision.ops": fake_tv_ops,
+        "torchvision.ops.deform_conv": fake_tv_dc,
+        "ComfyUI_ProPainter_Nodes.model.propainter": fake_pp_mod,
+    }):
+        spec = importlib.util.spec_from_file_location(
+            "propainter_offload_node_dc_test",
+            os.path.join(REPO, "propainter_offload_node.py"),
+        )
+        pon = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(pon)
+
+        assert fake_tv_ops.deform_conv2d is not fake_orig_deform_conv2d
+        assert fake_tv_dc.deform_conv2d is fake_tv_ops.deform_conv2d
+        assert fake_pp_mod.deform_conv2d is fake_tv_ops.deform_conv2d
+
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            out1 = fake_pp_mod.deform_conv2d(
+                CudaAwareTensor((1, 8, 16, 16), "cuda", "float16"),
+                CudaAwareTensor((1, 18, 16, 16), "cuda", "float16"),
+                CudaAwareTensor((8, 8, 3, 3), "cuda", "float16"),
+                bias=CudaAwareTensor((8,), "cuda", "float16"),
+                mask=CudaAwareTensor((1, 9, 16, 16), "cuda", "float16"),
+            )
+            out2 = fake_tv_ops.deform_conv2d(
+                CudaAwareTensor((1, 8, 16, 16), "cuda", "float16"),
+                CudaAwareTensor((1, 18, 16, 16), "cuda", "float16"),
+                CudaAwareTensor((8, 8, 3, 3), "cuda", "float16"),
+            )
+        assert out1.device.type == "cuda" and out1.dtype == "float16"
+        assert out2.device.type == "cuda" and out2.dtype == "float16"
+        # Call 1 tried cuda -> caught NotImplementedError -> ran cpu/float32; Call 2 went straight to cpu/float32
+        assert calls == [("cuda", "float16"), ("cpu", "float32"), ("cpu", "float32")], calls
+        assert buf.getvalue().count("CPU-fallback") == 1, buf.getvalue()
+
+    # Verify legacy/ layout vs active root files
+    legacy_dir = os.path.join(REPO, "legacy")
+    assert os.path.isdir(legacy_dir)
+    for leg in ("video_join_v2.json", "graph_diagram.png", "build_workflow.py", "test_join_clips.py", "README_chain.md"):
+        assert os.path.exists(os.path.join(legacy_dir, leg)), f"missing in legacy/: {leg}"
+        assert not os.path.exists(os.path.join(REPO, leg)), f"should be moved to legacy/: {leg}"
+    for active in (
+        "join_clips.py", "seam_presets.py", "propainter_offload_node.py",
+        "propainter_outpaint_offload_api.json", "propainter_outpaint_offload_safe.json",
+        "fit_outpaint_api.json", "film_fps_api.json", "rife_fps_api.json",
+        "video_join_v3_api.json", "video_join_v3_film_api.json",
+        "video_join_v4_api.json", "video_join_v4_rife_api.json",
+    ):
+        assert os.path.exists(os.path.join(REPO, active)), f"missing active file: {active}"
+
+
+def test_offload_stage_parking_and_adaptive_oom_shrink(tmp_path):
+    """Verifies stage-by-stage model parking (only 1 model on CUDA at a time)
+    and mid-run adaptive chunk_size shrinking on CUDA OOM without losing prior frames."""
+    import contextlib, importlib.util, types
+    from unittest import mock
+
+    class FakeArr:
+        def __init__(self, shape):
+            self.shape = tuple(shape)
+        def astype(self, _dt):
+            return self
+        def __mul__(self, _o):
+            return self
+        def __add__(self, _o):
+            return self
+
+    class FakeTensor:
+        def __init__(self, shape, device="cpu"):
+            self.shape = tuple(shape)
+            self.device = device
+        def __gt__(self, _v):
+            return FakeTensor(self.shape, self.device)
+        def to(self, *a, **kw):
+            return FakeTensor(self.shape, self.device)
+        def cpu(self):
+            return FakeTensor(self.shape, "cpu")
+        def float(self):
+            return FakeTensor(self.shape, self.device)
+        def half(self):
+            return FakeTensor(self.shape, self.device)
+        def unsqueeze(self, dim):
+            s = list(self.shape)
+            s.insert(dim if dim >= 0 else len(s) + 1 + dim, 1)
+            return FakeTensor(tuple(s), self.device)
+        def reshape(self, *shape):
+            return FakeTensor(shape, self.device)
+        def __imul__(self, _other):
+            return self
+        def __setitem__(self, _key, _val):
+            return None
+        def __getitem__(self, key):
+            if isinstance(key, tuple):
+                new_shape = []
+                for idx, sz in zip(key, self.shape):
+                    if isinstance(idx, int):
+                        continue
+                    if isinstance(idx, slice):
+                        st, sp, step = idx.indices(sz)
+                        new_shape.append(max(0, len(range(st, sp, step))))
+                    else:
+                        new_shape.append(sz)
+                if len(key) < len(self.shape):
+                    new_shape.extend(self.shape[len(key):])
+                return FakeTensor(tuple(new_shape), self.device)
+            return self
+
+    fake_np = types.ModuleType("numpy")
+    fake_np.float32 = float
+    fake_np.uint8 = int
+    fake_np.clip = lambda a, lo, hi: a
+
+    class FakeOOM(RuntimeError):
+        pass
+
+    fake_torch = types.ModuleType("torch")
+    fake_torch.uint8 = "uint8"
+    fake_torch.device = lambda s: types.SimpleNamespace(type=str(s).split(":")[0])
+    fake_torch.cuda = types.SimpleNamespace(
+        OutOfMemoryError=FakeOOM,
+        is_available=lambda: True,
+        empty_cache=lambda: None,
+        reset_peak_memory_stats=lambda: None,
+        max_memory_allocated=lambda: 0,
+    )
+    fake_torch.no_grad = contextlib.nullcontext
+    fake_torch.cat = lambda parts, dim=0: FakeTensor(
+        tuple(
+            sum(p.shape[dim] for p in parts) if i == dim else parts[0].shape[i]
+            for i in range(len(parts[0].shape))
+        )
+    )
+    fake_torch_nn = types.ModuleType("torch.nn")
+    fake_torch_nn_F = types.ModuleType("torch.nn.functional")
+    fake_torch_nn_F.interpolate = lambda x, size=None, mode=None, align_corners=False: FakeTensor(
+        (x.shape[0], x.shape[1], size[0], size[1]), x.device
+    )
+    fake_torch_nn.functional = fake_torch_nn_F
+    fake_torch.nn = fake_torch_nn
+
+    class FakeModel:
+        def __init__(self):
+            self.device = fake_torch.device("cpu")
+        def to(self, dev):
+            self.device = dev
+
+    models = types.SimpleNamespace(
+        raft_model=FakeModel(),
+        flow_model=FakeModel(),
+        inpaint_model=FakeModel(),
+    )
+
+    stage_active = []
+    oom_triggered = {"done": False}
+
+    class FakePPInfer:
+        class ProPainterConfig:
+            def __init__(self, ref_s, neigh, sub, raft_i, fp16, length, dev, out_sz):
+                self.video_length = length
+                self.subvideo_length = sub
+                self.use_half = False
+        @staticmethod
+        def compute_flow(_m, frames, cfg):
+            stage_active.append((
+                "compute_flow",
+                models.raft_model.device.type,
+                models.flow_model.device.type,
+                models.inpaint_model.device.type,
+            ))
+            b, t, _, h, w = frames.shape
+            return FakeTensor((b, max(1, t - 1), 2, h, w)), FakeTensor((b, max(1, t - 1), 2, h, w))
+        @staticmethod
+        def complete_flow(_m, flows, _fm, _sub):
+            stage_active.append((
+                "complete_flow",
+                models.raft_model.device.type,
+                models.flow_model.device.type,
+                models.inpaint_model.device.type,
+            ))
+            return flows
+        @staticmethod
+        def image_propagation(_m, frames, _md, _flows, _cfg):
+            stage_active.append((
+                "image_propagation",
+                models.raft_model.device.type,
+                models.flow_model.device.type,
+                models.inpaint_model.device.type,
+            ))
+            return frames, FakeTensor(frames.shape)
+        @staticmethod
+        def feature_propagation(_m, uf, _um, _md, _fl, orig, cfg):
+            stage_active.append((
+                "feature_propagation",
+                models.raft_model.device.type,
+                models.flow_model.device.type,
+                models.inpaint_model.device.type,
+            ))
+            # Trigger OOM on chunk 2 (when length > 5 and already past first chunk)
+            if not oom_triggered["done"] and len(stage_active) > 4 and cfg.video_length > 5:
+                oom_triggered["done"] = True
+                raise FakeOOM("CUDA out of memory. Tried to allocate 629.54 MiB")
+            return [FakeArr((64, 64, 3)) for _ in range(orig.shape[1])]
+
+    class FakePPImg:
+        @staticmethod
+        def extrapolation(frames, _cfg):
+            n = len(frames)
+            return list(frames), [None] * n, [None] * n
+        @staticmethod
+        def prepare_frames_and_masks_for_outpaint(pf, _pfm, _pmd, dev):
+            t = len(pf)
+            return (
+                FakeTensor((1, t, 3, 64, 64), dev),
+                FakeTensor((1, t, 1, 64, 64), dev),
+                FakeTensor((1, t, 1, 64, 64), dev),
+                FakeTensor((1, t, 3, 64, 64), dev),
+            )
+        @staticmethod
+        def handle_output(merged, flow_masks, masks_dilated):
+            return merged, flow_masks, masks_dilated
+
+    with mock.patch.dict(sys.modules, {
+        "numpy": fake_np,
+        "torch": fake_torch,
+        "torch.nn": fake_torch_nn,
+        "torch.nn.functional": fake_torch_nn_F,
+    }):
+        spec = importlib.util.spec_from_file_location(
+            "propainter_offload_node_oom_test",
+            os.path.join(REPO, "propainter_offload_node.py"),
+        )
+        pon = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(pon)
+        node = pon.ProPainterOutpaintOffload()
+        img_cfg = types.SimpleNamespace(outpaint_size=(64, 64))
+        frames_15 = [FakeArr((64, 64, 3)) for _ in range(15)]
+
+        out_f, out_m = node._run_chunked(
+            models, FakePPInfer, FakePPImg, frames_15, img_cfg,
+            ref_stride=10, neighbor_length=6, subvideo_length=10, raft_iter=20,
+            fp16="disable", device=fake_torch.device("cuda"),
+            chunk_size=10, overlap=2, flow_scale=0.5, park=True,
+        )
+        assert oom_triggered["done"] is True
+        assert len(out_f) == 15
+        assert out_m.shape == (1, 15, 1, 64, 64)
+        # Only 1 model was on CUDA in each stage!
+        assert stage_active[0] == ("compute_flow", "cuda", "cpu", "cpu")
+        assert stage_active[1] == ("complete_flow", "cpu", "cuda", "cpu")
+        assert stage_active[2] == ("image_propagation", "cpu", "cpu", "cuda")
+        assert stage_active[3] == ("feature_propagation", "cpu", "cpu", "cuda")
+        # After chunk completion, all models parked on CPU
+        assert (models.raft_model.device.type, models.flow_model.device.type, models.inpaint_model.device.type) == ("cpu", "cpu", "cpu")
+
+
+def test_offload_progressbar_and_comfy_eta_display(tmp_path):
+    """Verifies ProPainterOutpaintOffload emits comfy.utils.ProgressBar updates
+    and comfy_submit_and_wait displays [val/max], %, elapsed/~est_total, left ~eta."""
+    import base64, contextlib, hashlib, importlib.util, io, socket, struct, threading, time, types
+    from contextlib import redirect_stdout
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from unittest import mock
+
+    # 1. Verify _ProgressHelper + _run_chunked emits monotonic comfy.utils.ProgressBar steps
+    class FakeArr:
+        def __init__(self, shape):
+            self.shape = tuple(shape)
+        def astype(self, _dt):
+            return self
+        def __mul__(self, _o):
+            return self
+        def __add__(self, _o):
+            return self
+
+    class FakeTensor:
+        def __init__(self, shape, device="cpu"):
+            self.shape = tuple(shape)
+            self.device = device
+        def __gt__(self, _v):
+            return FakeTensor(self.shape, self.device)
+        def to(self, *a, **kw):
+            return FakeTensor(self.shape, self.device)
+        def cpu(self):
+            return FakeTensor(self.shape, "cpu")
+        def float(self):
+            return FakeTensor(self.shape, self.device)
+        def half(self):
+            return FakeTensor(self.shape, self.device)
+        def unsqueeze(self, dim):
+            s = list(self.shape)
+            s.insert(dim if dim >= 0 else len(s) + 1 + dim, 1)
+            return FakeTensor(tuple(s), self.device)
+        def reshape(self, *shape):
+            return FakeTensor(shape, self.device)
+        def __imul__(self, _other):
+            return self
+        def __setitem__(self, _key, _val):
+            return None
+        def __getitem__(self, key):
+            if isinstance(key, tuple):
+                new_shape = []
+                for idx, sz in zip(key, self.shape):
+                    if isinstance(idx, int):
+                        continue
+                    if isinstance(idx, slice):
+                        st, sp, step = idx.indices(sz)
+                        new_shape.append(max(0, len(range(st, sp, step))))
+                    else:
+                        new_shape.append(sz)
+                if len(key) < len(self.shape):
+                    new_shape.extend(self.shape[len(key):])
+                return FakeTensor(tuple(new_shape), self.device)
+            return self
+
+    pbar_events = []
+
+    class FakeProgressBar:
+        def __init__(self, total):
+            self.total = total
+        def update_absolute(self, value, total=None):
+            pbar_events.append((value, total if total is not None else self.total))
+
+    fake_comfy = types.ModuleType("comfy")
+    fake_comfy_utils = types.ModuleType("comfy.utils")
+    fake_comfy_utils.ProgressBar = FakeProgressBar
+    fake_comfy.utils = fake_comfy_utils
+
+    fake_np = types.ModuleType("numpy")
+    fake_np.float32 = float
+    fake_np.uint8 = int
+    fake_np.clip = lambda a, lo, hi: a
+
+    fake_torch = types.ModuleType("torch")
+    fake_torch.uint8 = "uint8"
+    fake_torch.device = lambda s: types.SimpleNamespace(type=str(s).split(":")[0])
+    fake_torch.cuda = types.SimpleNamespace(
+        is_available=lambda: False, empty_cache=lambda: None,
+        reset_peak_memory_stats=lambda: None, max_memory_allocated=lambda: 0,
+    )
+    fake_torch.no_grad = contextlib.nullcontext
+    fake_torch.cat = lambda parts, dim=0: FakeTensor(
+        tuple(
+            sum(p.shape[dim] for p in parts) if i == dim else parts[0].shape[i]
+            for i in range(len(parts[0].shape))
+        )
+    )
+    fake_torch_nn = types.ModuleType("torch.nn")
+    fake_torch_nn_F = types.ModuleType("torch.nn.functional")
+    fake_torch_nn_F.interpolate = lambda x, size=None, mode=None, align_corners=False: FakeTensor(
+        (x.shape[0], x.shape[1], size[0], size[1]), x.device
+    )
+    fake_torch_nn.functional = fake_torch_nn_F
+    fake_torch.nn = fake_torch_nn
+
+    class FakeModel:
+        def __init__(self):
+            self.device = fake_torch.device("cpu")
+        def to(self, dev):
+            self.device = dev
+
+    models = types.SimpleNamespace(raft_model=FakeModel(), flow_model=FakeModel(), inpaint_model=FakeModel())
+
+    class FakePPInfer:
+        class ProPainterConfig:
+            def __init__(self, ref_s, neigh, sub, raft_i, fp16, length, dev, out_sz):
+                self.video_length = length
+                self.subvideo_length = sub
+                self.use_half = False
+        @staticmethod
+        def compute_flow(_m, frames, _c):
+            b, t, _, h, w = frames.shape
+            return FakeTensor((b, max(1, t - 1), 2, h, w)), FakeTensor((b, max(1, t - 1), 2, h, w))
+        @staticmethod
+        def complete_flow(_m, flows, _fm, _sub):
+            return flows
+        @staticmethod
+        def image_propagation(_m, frames, _md, _fl, _c):
+            return frames, FakeTensor(frames.shape)
+        @staticmethod
+        def feature_propagation(_m, uf, _um, _md, _fl, orig, _c):
+            return [FakeArr((64, 64, 3)) for _ in range(orig.shape[1])]
+
+    class FakePPImg:
+        @staticmethod
+        def extrapolation(frames, _cfg):
+            n = len(frames)
+            return list(frames), [None] * n, [None] * n
+        @staticmethod
+        def prepare_frames_and_masks_for_outpaint(pf, _pfm, _pmd, dev):
+            t = len(pf)
+            return (
+                FakeTensor((1, t, 3, 64, 64), dev),
+                FakeTensor((1, t, 1, 64, 64), dev),
+                FakeTensor((1, t, 1, 64, 64), dev),
+                FakeTensor((1, t, 3, 64, 64), dev),
+            )
+        @staticmethod
+        def handle_output(merged, flow_masks, masks_dilated):
+            return merged, flow_masks, masks_dilated
+
+    with mock.patch.dict(sys.modules, {
+        "numpy": fake_np, "torch": fake_torch,
+        "torch.nn": fake_torch_nn, "torch.nn.functional": fake_torch_nn_F,
+        "comfy": fake_comfy, "comfy.utils": fake_comfy_utils,
+    }):
+        spec = importlib.util.spec_from_file_location(
+            "propainter_offload_node_pb_test",
+            os.path.join(REPO, "propainter_offload_node.py"),
+        )
+        pon = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(pon)
+        node = pon.ProPainterOutpaintOffload()
+        img_cfg = types.SimpleNamespace(outpaint_size=(64, 64))
+        frames_18 = [FakeArr((64, 64, 3)) for _ in range(18)]
+        node._run_chunked(
+            models, FakePPInfer, FakePPImg, frames_18, img_cfg,
+            ref_stride=10, neighbor_length=6, subvideo_length=10, raft_iter=20,
+            fp16="disable", device=fake_torch.device("cpu"),
+            chunk_size=10, overlap=2, flow_scale=0.5, park=False,
+        )
+        assert len(pbar_events) >= 4
+        vals = [v for v, _ in pbar_events]
+        assert vals == sorted(vals) and vals[-1] == 18
+        assert all(mx == 18 for _, mx in pbar_events)
+
+    # 2. Verify comfy_submit_and_wait displays ETA (~est_total and left ~eta) when progress arrives
+    def _ws_frame(text_str):
+        data = text_str.encode("utf-8")
+        return (bytes([0x81, len(data)]) + data) if len(data) < 126 else (bytes([0x81, 126]) + struct.pack("!H", len(data)) + data)
+
+    pid_eta = "eta-pid-1"
+    ready_ev = threading.Event()
+    hist_eta = {}
+
+    class EtaWsHandler(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+        def do_POST(self):
+            ln = int(self.headers.get("Content-Length", 0))
+            _ = self.rfile.read(ln) if ln else b""
+            body = json.dumps({"prompt_id": pid_eta, "number": 1, "node_errors": {}}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            ready_ev.set()
+        def do_GET(self):
+            if self.path.startswith("/ws"):
+                ws_key = self.headers.get("Sec-WebSocket-Key", "")
+                accept = base64.b64encode(
+                    hashlib.sha1((ws_key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode("ascii")).digest()
+                ).decode("ascii")
+                self.send_response(101, "Switching Protocols")
+                self.send_header("Upgrade", "websocket")
+                self.send_header("Connection", "Upgrade")
+                self.send_header("Sec-WebSocket-Accept", accept)
+                self.end_headers()
+                ready_ev.wait(timeout=5)
+                self.wfile.write(_ws_frame(json.dumps({"type": "executing", "data": {"prompt_id": pid_eta, "node": "2"}})))
+                self.wfile.flush()
+                time.sleep(0.25)
+                self.wfile.write(_ws_frame(json.dumps({"type": "progress", "data": {"prompt_id": pid_eta, "node": "2", "value": 5, "max": 20}})))
+                self.wfile.flush()
+                time.sleep(0.45)
+                hist_eta[pid_eta] = {"outputs": {"3": {"gifs": [{"filename": "eta_ok.mp4", "subfolder": "", "type": "output"}]}}}
+                return
+            if self.path.startswith("/history/"):
+                body = json.dumps({pid_eta: hist_eta[pid_eta]} if pid_eta in hist_eta else {}).encode("utf-8")
+            elif self.path.startswith("/queue"):
+                body = json.dumps({"queue_running": [[1, pid_eta, {}]], "queue_pending": []}).encode("utf-8")
+            else:
+                body = b"{}"
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    srv = ThreadingHTTPServer(("127.0.0.1", port), EtaWsHandler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        wf = json.load(open(os.path.join(REPO, "propainter_outpaint_offload_api.json"), encoding="utf-8"))
+        jc.set_runtime_lang("en")
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            oname, _, _ = jc.comfy_submit_and_wait(
+                wf, f"http://127.0.0.1:{port}", timeout=3600, label="outpaint",
+                poll_interval=0.1, progress_interval=0.2,
+            )
+        assert oname == "eta_ok.mp4"
+        out_s = buf.getvalue()
+        assert "/ max 3600s" in out_s, out_s
+        assert "[5/20], 25%," in out_s, out_s
+        assert "s/~" in out_s and "left ~" in out_s, out_s
+    finally:
+        srv.shutdown()
+        srv.server_close()

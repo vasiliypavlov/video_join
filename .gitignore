@@ -1,0 +1,16 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.venv/
+venv/
+env/
+
+# Temporary / generated test outputs
+_tmp*/
+tmp/
+*.report.json
+.DS_Store
+Thumbs.db
+media/

@@ -1,0 +1,6 @@
+# Core runtime dependency for seam metrics & smart auto mode
+numpy>=1.24.0
+
+# Optional: diagrams & tests
+# matplotlib>=3.7.0
+# pytest>=7.0.0

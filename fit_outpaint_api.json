@@ -1,0 +1,59 @@
+{
+  "1": {
+    "class_type": "VHS_LoadVideo",
+    "inputs": {
+      "video": "clip.mp4",
+      "force_rate": 0,
+      "custom_width": 0,
+      "custom_height": 0,
+      "frame_load_cap": 0,
+      "skip_first_frames": 0,
+      "select_every_nth": 1,
+      "format": "None"
+    },
+    "_meta": {
+      "title": "Video in"
+    }
+  },
+  "2": {
+    "class_type": "ProPainterOutpaint",
+    "inputs": {
+      "image": [
+        "1",
+        0
+      ],
+      "width": 720,
+      "height": 1280,
+      "width_scale": 1.0,
+      "height_scale": 1.0235,
+      "mask_dilates": 5,
+      "flow_mask_dilates": 8,
+      "ref_stride": 10,
+      "neighbor_length": 10,
+      "subvideo_length": 40,
+      "raft_iter": 20,
+      "fp16": "enable"
+    },
+    "_meta": {
+      "title": "ProPainter Outpaint"
+    }
+  },
+  "3": {
+    "class_type": "VHS_VideoCombine",
+    "inputs": {
+      "images": [
+        "2",
+        0
+      ],
+      "frame_rate": 24.0,
+      "loop_count": 0,
+      "filename_prefix": "propainter_outpaint",
+      "format": "video/h264-mp4",
+      "pingpong": false,
+      "save_output": true
+    },
+    "_meta": {
+      "title": "Encode outpainted video"
+    }
+  }
+}

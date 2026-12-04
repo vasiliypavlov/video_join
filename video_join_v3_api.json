@@ -1,0 +1,511 @@
+{
+  "1": {
+    "class_type": "VHS_LoadVideo",
+    "inputs": {
+      "video": "Шахтёр с доской на каске.mp4",
+      "force_rate": 30,
+      "custom_width": 0,
+      "custom_height": 0,
+      "frame_load_cap": 0,
+      "skip_first_frames": 0,
+      "select_every_nth": 1,
+      "format": "None"
+    },
+    "_meta": {
+      "title": "Video A (first)"
+    }
+  },
+  "2": {
+    "class_type": "VHS_LoadVideo",
+    "inputs": {
+      "video": "Поезд-8-Шахтер.mp4",
+      "force_rate": 30,
+      "custom_width": 0,
+      "custom_height": 0,
+      "frame_load_cap": 0,
+      "skip_first_frames": 0,
+      "select_every_nth": 1,
+      "format": "None"
+    },
+    "_meta": {
+      "title": "Video B (second)"
+    }
+  },
+  "3": {
+    "class_type": "VHS_VideoInfoLoaded",
+    "inputs": {
+      "video_info": [
+        "1",
+        3
+      ]
+    },
+    "_meta": {
+      "title": "fps / size / frames (A)"
+    }
+  },
+  "4": {
+    "class_type": "SimpleMathInt+",
+    "inputs": {
+      "value": 24
+    },
+    "_meta": {
+      "title": "K = transition length (frames)"
+    }
+  },
+  "5": {
+    "class_type": "SimpleMathInt+",
+    "inputs": {
+      "value": 2
+    },
+    "_meta": {
+      "title": "M = rife multiplier"
+    }
+  },
+  "6": {
+    "class_type": "SimpleMath+",
+    "inputs": {
+      "a": [
+        "1",
+        1
+      ],
+      "c": [
+        "4",
+        0
+      ],
+      "value": "max(a - c, 0)"
+    },
+    "_meta": {
+      "title": "n - K"
+    }
+  },
+  "7": {
+    "class_type": "SimpleMath+",
+    "inputs": {
+      "a": [
+        "1",
+        1
+      ],
+      "b": [
+        "3",
+        0
+      ],
+      "c": [
+        "4",
+        0
+      ],
+      "value": "a/b - c/b"
+    },
+    "_meta": {
+      "title": "D1 = (n-K)/fps, sec"
+    }
+  },
+  "8": {
+    "class_type": "SimpleMath+",
+    "inputs": {
+      "a": [
+        "4",
+        0
+      ],
+      "b": [
+        "3",
+        0
+      ],
+      "value": "a/b"
+    },
+    "_meta": {
+      "title": "W = K/fps, sec"
+    }
+  },
+  "9": {
+    "class_type": "SimpleMath+",
+    "inputs": {
+      "a": [
+        "3",
+        0
+      ],
+      "value": "a"
+    },
+    "_meta": {
+      "title": "out fps = fps"
+    }
+  },
+  "10": {
+    "class_type": "ImageFromBatch+",
+    "inputs": {
+      "image": [
+        "1",
+        0
+      ],
+      "start": 0,
+      "length": [
+        "6",
+        0
+      ]
+    },
+    "_meta": {
+      "title": "A: head (0..n-K-1)"
+    }
+  },
+  "11": {
+    "class_type": "ImageFromBatch+",
+    "inputs": {
+      "image": [
+        "1",
+        0
+      ],
+      "start": [
+        "6",
+        0
+      ],
+      "length": [
+        "4",
+        0
+      ]
+    },
+    "_meta": {
+      "title": "A: tail (n-K..n-1)"
+    }
+  },
+  "12": {
+    "class_type": "ImageFromBatch+",
+    "inputs": {
+      "image": [
+        "2",
+        0
+      ],
+      "start": 0,
+      "length": [
+        "4",
+        0
+      ]
+    },
+    "_meta": {
+      "title": "B: head (0..K-1)"
+    }
+  },
+  "13": {
+    "class_type": "ImageFromBatch+",
+    "inputs": {
+      "image": [
+        "2",
+        0
+      ],
+      "start": [
+        "4",
+        0
+      ],
+      "length": -1
+    },
+    "_meta": {
+      "title": "B: tail (K..m-1)"
+    }
+  },
+  "14": {
+    "class_type": "TransitionMask+",
+    "inputs": {
+      "width": [
+        "3",
+        3
+      ],
+      "height": [
+        "3",
+        4
+      ],
+      "frames": [
+        "4",
+        0
+      ],
+      "start_frame": 0,
+      "end_frame": [
+        "4",
+        0
+      ],
+      "transition_type": "fade",
+      "timing_function": "in-out"
+    },
+    "_meta": {
+      "title": "Crossfade mask (fade)"
+    }
+  },
+  "15": {
+    "class_type": "ImageCompositeFromMaskBatch+",
+    "inputs": {
+      "image_from": [
+        "11",
+        0
+      ],
+      "image_to": [
+        "12",
+        0
+      ],
+      "mask": [
+        "14",
+        0
+      ]
+    },
+    "_meta": {
+      "title": "Transition = A_tail x B_head"
+    }
+  },
+  "16": {
+    "class_type": "ImageBatchMultiple+",
+    "inputs": {
+      "image_1": [
+        "10",
+        0
+      ],
+      "image_2": [
+        "29",
+        0
+      ],
+      "image_3": [
+        "13",
+        0
+      ],
+      "method": "lanczos"
+    },
+    "_meta": {
+      "title": "A_head + transition + B_tail"
+    }
+  },
+  "17": {
+    "class_type": "RIFE VFI",
+    "inputs": {
+      "frames": [
+        "15",
+        0
+      ],
+      "ckpt_name": "rife49.pth",
+      "clear_cache_after_n_frames": 10,
+      "multiplier": [
+        "5",
+        0
+      ],
+      "fast_mode": true,
+      "ensemble": true,
+      "scale_factor": 1.0,
+      "dtype": "float32",
+      "torch_compile": false,
+      "batch_size": 1,
+      "out_dtype": "float32"
+    },
+    "_meta": {
+      "title": "RIFE VFI (rife49.pth) - zone only"
+    }
+  },
+  "18": {
+    "class_type": "TrimAudioDuration",
+    "inputs": {
+      "audio": [
+        "1",
+        2
+      ],
+      "start_index": 0.0,
+      "duration": [
+        "7",
+        1
+      ]
+    },
+    "_meta": {
+      "title": "A: audio up to seam"
+    }
+  },
+  "19": {
+    "class_type": "TrimAudioDuration",
+    "inputs": {
+      "audio": [
+        "1",
+        2
+      ],
+      "start_index": [
+        "7",
+        1
+      ],
+      "duration": [
+        "8",
+        1
+      ]
+    },
+    "_meta": {
+      "title": "A: audio tail (transition zone)"
+    }
+  },
+  "20": {
+    "class_type": "TrimAudioDuration",
+    "inputs": {
+      "audio": [
+        "2",
+        2
+      ],
+      "start_index": 0.0,
+      "duration": [
+        "8",
+        1
+      ]
+    },
+    "_meta": {
+      "title": "B: audio head (transition zone)"
+    }
+  },
+  "21": {
+    "class_type": "TrimAudioDuration",
+    "inputs": {
+      "audio": [
+        "2",
+        2
+      ],
+      "start_index": [
+        "8",
+        1
+      ],
+      "duration": 9999.0
+    },
+    "_meta": {
+      "title": "B: audio after transition zone"
+    }
+  },
+  "22": {
+    "class_type": "AudioMerge",
+    "inputs": {
+      "audio1": [
+        "19",
+        0
+      ],
+      "audio2": [
+        "20",
+        0
+      ],
+      "merge_method": "mean"
+    },
+    "_meta": {
+      "title": "Audio crossfade"
+    }
+  },
+  "23": {
+    "class_type": "AudioConcat",
+    "inputs": {
+      "audio1": [
+        "18",
+        0
+      ],
+      "audio2": [
+        "22",
+        0
+      ],
+      "direction": "after"
+    },
+    "_meta": {
+      "title": "A + crossfade"
+    }
+  },
+  "24": {
+    "class_type": "AudioConcat",
+    "inputs": {
+      "audio1": [
+        "23",
+        0
+      ],
+      "audio2": [
+        "21",
+        0
+      ],
+      "direction": "after"
+    },
+    "_meta": {
+      "title": "Final audio track"
+    }
+  },
+  "25": {
+    "class_type": "VHS_VideoCombine",
+    "inputs": {
+      "images": [
+        "16",
+        0
+      ],
+      "audio": [
+        "24",
+        0
+      ],
+      "frame_rate": [
+        "9",
+        1
+      ],
+      "loop_count": 0,
+      "filename_prefix": "video_join_v3",
+      "format": "video/h264-mp4",
+      "pingpong": false,
+      "save_output": true
+    },
+    "_meta": {
+      "title": "Encode video + audio"
+    }
+  },
+  "26": {
+    "class_type": "VHS_SelectEveryNthImage",
+    "inputs": {
+      "images": [
+        "17",
+        0
+      ],
+      "select_every_nth": [
+        "5",
+        0
+      ],
+      "skip_first_images": 1
+    },
+    "_meta": {
+      "title": "keep interpolated frames"
+    }
+  },
+  "27": {
+    "class_type": "ImageFromBatch+",
+    "inputs": {
+      "image": [
+        "17",
+        0
+      ],
+      "start": [
+        "28",
+        0
+      ],
+      "length": 1
+    },
+    "_meta": {
+      "title": "last transition frame"
+    }
+  },
+  "28": {
+    "class_type": "SimpleMath+",
+    "inputs": {
+      "a": [
+        "4",
+        0
+      ],
+      "b": [
+        "5",
+        0
+      ],
+      "value": "a*b - b"
+    },
+    "_meta": {
+      "title": "last index = (K-1)*M"
+    }
+  },
+  "29": {
+    "class_type": "ImageBatchMultiple+",
+    "inputs": {
+      "image_1": [
+        "26",
+        0
+      ],
+      "image_2": [
+        "27",
+        0
+      ],
+      "method": "lanczos"
+    },
+    "_meta": {
+      "title": "transition zone = K frames"
+    }
+  }
+}

@@ -1,0 +1,253 @@
+{
+  "id": "vfi-film-safe",
+  "revision": 0,
+  "last_node_id": 4,
+  "last_link_id": 2,
+  "nodes": [
+    {
+      "id": 1,
+      "type": "VHS_LoadVideo",
+      "pos": [
+        -820,
+        -220
+      ],
+      "size": [
+        300,
+        780
+      ],
+      "flags": {},
+      "order": 0,
+      "mode": 0,
+      "title": "Video in (window 32 frames)",
+      "inputs": [
+        {
+          "name": "meta_batch",
+          "type": "VHS_BatchManager",
+          "link": null,
+          "shape": 7
+        },
+        {
+          "name": "vae",
+          "type": "VAE",
+          "link": null,
+          "shape": 7
+        }
+      ],
+      "outputs": [
+        {
+          "name": "IMAGE",
+          "type": "IMAGE",
+          "links": [
+            1
+          ],
+          "slot_index": 0,
+          "shape": 3
+        },
+        {
+          "name": "frame_count",
+          "type": "INT",
+          "links": null,
+          "slot_index": 1,
+          "shape": 3
+        },
+        {
+          "name": "audio",
+          "type": "AUDIO",
+          "links": null,
+          "slot_index": 2,
+          "shape": 3
+        },
+        {
+          "name": "video_info",
+          "type": "VHS_VIDEOINFO",
+          "links": null,
+          "slot_index": 3,
+          "shape": 3
+        }
+      ],
+      "properties": {
+        "cnr_id": "comfyui-videohelpersuite",
+        "ver": "4ee72c065db22c9d96c2427954dc69e7b908444b",
+        "Node name for S&R": "VHS_LoadVideo"
+      },
+      "widgets_values": [
+        "clip.mp4",
+        0,
+        0,
+        0,
+        32,
+        0,
+        1,
+        "None"
+      ]
+    },
+    {
+      "id": 2,
+      "type": "FILM VFI",
+      "pos": [
+        -380,
+        -220
+      ],
+      "size": [
+        340,
+        340
+      ],
+      "flags": {},
+      "order": 1,
+      "mode": 0,
+      "title": "FILM (memory-safe)",
+      "inputs": [
+        {
+          "name": "frames",
+          "type": "IMAGE",
+          "link": 1
+        }
+      ],
+      "outputs": [
+        {
+          "name": "IMAGE",
+          "type": "IMAGE",
+          "links": [
+            2
+          ],
+          "slot_index": 0,
+          "shape": 3
+        }
+      ],
+      "properties": {
+        "cnr_id": "comfyui-frame-interpolation",
+        "ver": "26545cc2dd95bc3d27f056016300673bdeee78f5",
+        "Node name for S&R": "FILM VFI"
+      },
+      "widgets_values": [
+        "film_net_fp32.pt",
+        4,
+        2
+      ]
+    },
+    {
+      "id": 3,
+      "type": "VHS_VideoCombine",
+      "pos": [
+        120,
+        -220
+      ],
+      "size": [
+        360,
+        480
+      ],
+      "flags": {},
+      "order": 2,
+      "mode": 0,
+      "title": "Encode window to disk",
+      "inputs": [
+        {
+          "name": "images",
+          "type": "IMAGE",
+          "link": 2
+        },
+        {
+          "name": "audio",
+          "type": "AUDIO",
+          "link": null,
+          "shape": 7
+        },
+        {
+          "name": "meta_batch",
+          "type": "VHS_BatchManager",
+          "link": null,
+          "shape": 7
+        },
+        {
+          "name": "vae",
+          "type": "VAE",
+          "link": null,
+          "shape": 7
+        }
+      ],
+      "outputs": [
+        {
+          "name": "Filenames",
+          "type": "VHS_FILENAMES",
+          "links": null,
+          "slot_index": 0,
+          "shape": 3
+        }
+      ],
+      "properties": {
+        "cnr_id": "comfyui-videohelpersuite",
+        "ver": "4ee72c065db22c9d96c2427954dc69e7b908444b",
+        "Node name for S&R": "VHS_VideoCombine"
+      },
+      "widgets_values": [
+        48.0,
+        0,
+        "film_vfi_safe",
+        "video/h264-mp4",
+        false,
+        true
+      ]
+    },
+    {
+      "id": 4,
+      "type": "MarkdownNote",
+      "pos": [
+        1980,
+        -900
+      ],
+      "size": [
+        640,
+        900
+      ],
+      "flags": {},
+      "order": 3,
+      "mode": 0,
+      "title": "Карта нод - FILM (интерполяция, защита памяти)",
+      "inputs": [],
+      "outputs": [],
+      "properties": {
+        "text": "### FILM - интерполяция кадров с защитой памяти\n\nСкорость памяти **не зависит от длины ролика**: загрузчик берёт окно из 32 кадров, всё остальное ограничено этим окном.\n\n**Узлы**\n- `Load Video (Upload)` (VHS) -> окно кадров: `frame_load_cap` = 32, `skip_first_frames` = сдвиг окна\n- `FILM` -> промежуточные кадры\n- `Video Combine` (VHS) -> сразу на диск (дальше по конвейеру кадры не копятся в RAM)\n\n**Память (720p, один кадр = 10.5 МБ в fp32)**\n- старый воркфлоу (`frame_load_cap` = 0) грузил ВСЕ кадры: 30 с при 24 fps = 720 кадров = 7.6 ГБ только на вход, плюс выходной ряд удваивался при склейке -> падение на 30+ с\n- здесь: вход = 32 кадров = 0.33 ГБ, выход = 63 кадров = 0.65 ГБ (fp32 - у FILM нет виджета точности) -> пик в разы меньше и не растёт\n\n**Настройки**\n- `frame_load_cap` = 32 (окно), `skip_first_frames` = сдвиг окна (0 для начала)\n- у FILM нет виджета точности: промежуточные кадры всегда fp32, поэтому окно меньше, чем у RIFE\n- `clear_cache_after_n_frames` = 4: частый сброс CUDA-кэша и gc\n- `multiplier` = 2 (минимум 2): выходной fps = 2 * fps исходника. `Video Combine` -> `frame_rate` = 48 (24 * 2); если исходник 30 fps - поставь 60\n\n**Как закрыть длинный ролик**\nОкно W кадров; следующее окно начинается с последнего кадра предыдущего (`skip_first_frames` += W-1), у каждого окна, кроме последнего, отбрасывается 1 последний кадр, файлы склеиваются через ffmpeg concat.\n\n**Версии паков (на момент сборки)**\n- ComfyUI-VideoHelperSuite [1.7.9]\n- ComfyUI-Frame-Interpolation [1.0.11]\n",
+        "Node name for S&R": "MarkdownNote"
+      },
+      "widgets_values": [
+        "### FILM - интерполяция кадров с защитой памяти\n\nСкорость памяти **не зависит от длины ролика**: загрузчик берёт окно из 32 кадров, всё остальное ограничено этим окном.\n\n**Узлы**\n- `Load Video (Upload)` (VHS) -> окно кадров: `frame_load_cap` = 32, `skip_first_frames` = сдвиг окна\n- `FILM` -> промежуточные кадры\n- `Video Combine` (VHS) -> сразу на диск (дальше по конвейеру кадры не копятся в RAM)\n\n**Память (720p, один кадр = 10.5 МБ в fp32)**\n- старый воркфлоу (`frame_load_cap` = 0) грузил ВСЕ кадры: 30 с при 24 fps = 720 кадров = 7.6 ГБ только на вход, плюс выходной ряд удваивался при склейке -> падение на 30+ с\n- здесь: вход = 32 кадров = 0.33 ГБ, выход = 63 кадров = 0.65 ГБ (fp32 - у FILM нет виджета точности) -> пик в разы меньше и не растёт\n\n**Настройки**\n- `frame_load_cap` = 32 (окно), `skip_first_frames` = сдвиг окна (0 для начала)\n- у FILM нет виджета точности: промежуточные кадры всегда fp32, поэтому окно меньше, чем у RIFE\n- `clear_cache_after_n_frames` = 4: частый сброс CUDA-кэша и gc\n- `multiplier` = 2 (минимум 2): выходной fps = 2 * fps исходника. `Video Combine` -> `frame_rate` = 48 (24 * 2); если исходник 30 fps - поставь 60\n\n**Как закрыть длинный ролик**\nОкно W кадров; следующее окно начинается с последнего кадра предыдущего (`skip_first_frames` += W-1), у каждого окна, кроме последнего, отбрасывается 1 последний кадр, файлы склеиваются через ffmpeg concat.\n\n**Версии паков (на момент сборки)**\n- ComfyUI-VideoHelperSuite [1.7.9]\n- ComfyUI-Frame-Interpolation [1.0.11]\n"
+      ]
+    }
+  ],
+  "links": [
+    [
+      1,
+      1,
+      0,
+      2,
+      0,
+      "IMAGE"
+    ],
+    [
+      2,
+      2,
+      0,
+      3,
+      0,
+      "IMAGE"
+    ]
+  ],
+  "groups": [
+    {
+      "id": 1,
+      "title": "FILM interpolation of frames (memory-safe window)",
+      "bounding": [
+        -880,
+        -300,
+        1420,
+        500
+      ],
+      "color": "#192",
+      "font_size": 24,
+      "flags": {}
+    }
+  ],
+  "config": {},
+  "extra": {},
+  "version": 0.4
+}

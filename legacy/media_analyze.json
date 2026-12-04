@@ -1,0 +1,64 @@
+{
+  "clips": [
+    {
+      "path": "media/videoC\\VideoC_1.mp4",
+      "name": "VideoC_1.mp4",
+      "size_bytes": 697584,
+      "duration": 2.25,
+      "has_video": true,
+      "has_audio": true,
+      "width": 720,
+      "height": 1310,
+      "codec": "h264",
+      "pix_fmt": "yuv420p",
+      "sar": "1:1",
+      "fps": 24.0,
+      "r_fps": 24.0,
+      "audio_codec": "aac",
+      "sample_rate": 48000,
+      "channels": 2,
+      "frames": 54
+    },
+    {
+      "path": "media/videoC\\VideoC_2.mp4",
+      "name": "VideoC_2.mp4",
+      "size_bytes": 670016,
+      "duration": 1.5,
+      "has_video": true,
+      "has_audio": true,
+      "width": 720,
+      "height": 1310,
+      "codec": "h264",
+      "pix_fmt": "yuv420p",
+      "sar": "1:1",
+      "fps": 24.0,
+      "r_fps": 24.0,
+      "audio_codec": "aac",
+      "sample_rate": 48000,
+      "channels": 2,
+      "frames": 36
+    }
+  ],
+  "seams": [
+    {
+      "index": 0,
+      "from": "VideoC_1.mp4",
+      "to": "VideoC_2.mp4",
+      "psnr_db": 26.87,
+      "mae": 8.1198,
+      "identical": false,
+      "matched": false,
+      "shifted": false,
+      "a_index": 53,
+      "b_index": 0,
+      "pairs_tested": 144,
+      "ssim": 0.9055,
+      "zncc": 0.9901,
+      "dluma": 2.22,
+      "shift_dx": 0,
+      "shift_dy": -1,
+      "action": "hard_cut",
+      "class": "same_plan"
+    }
+  ]
+}
