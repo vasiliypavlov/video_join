@@ -97,15 +97,6 @@ def emulate_upscale(src, resolution, max_resolution, out_path):
     return out_path
 
 
-def emulate_rcas(src, strength, out_path):
-    """Эмулирует ImageSharpenChunked: сохраняет размер, FPS и число кадров."""
-    cmd = [
-        "ffmpeg", "-y", "-v", "error", "-i", src,
-        "-vf", "cas=strength=%.3f" % min(1.0, max(0.0, float(strength))),
-        "-c:v", "libx264", "-crf", "16", "-preset", "veryfast", "-pix_fmt", "yuv420p", out_path,
-    ]
-    subprocess.run(cmd, check=True)
-    return out_path
 
 
 def emulate_rife(src, multiplier, out_path):
@@ -186,7 +177,6 @@ class H(BaseHTTPRequestHandler):
         multiplier = 2
         outpaint_spec = None
         seedvr2_spec = None
-        rcas_spec = None
         audio_wired = set()
         for _nid, spec in prompt.items():
             for val in (spec.get("inputs") or {}).values():
@@ -224,8 +214,6 @@ class H(BaseHTTPRequestHandler):
                     int(ins.get("resolution", 1080)),
                     int(ins.get("max_resolution", 1920)),
                 )
-            elif ct == "ImageSharpenChunked":
-                rcas_spec = float(ins.get("strength", 0.25))
 
         # Настоящий VHS падает на ролике без звуковой дорожки только если слот audio подключён:
         # "Output file does not contain any stream". Повторяем это поведение.
@@ -307,12 +295,6 @@ class H(BaseHTTPRequestHandler):
                     work = os.path.join(ARGS.work_dir, "mock_seedvr2_%s.mp4" % os.path.splitext(str(video))[0])
                     os.makedirs(ARGS.work_dir, exist_ok=True)
                     emulate_upscale(src, *seedvr2_spec, work)
-                    out_file = work
-                elif rcas_spec is not None and video:
-                    src = os.path.join(ARGS.input_dir, str(video))
-                    work = os.path.join(ARGS.work_dir, "mock_rcas_%s.mp4" % os.path.splitext(str(video))[0])
-                    os.makedirs(ARGS.work_dir, exist_ok=True)
-                    emulate_rcas(src, rcas_spec, work)
                     out_file = work
                 elif video and (str(video).startswith("rife_chunk_") or str(video).startswith("film_chunk_") or str(video).startswith("vfi_chunk_")):
                     src = os.path.join(ARGS.input_dir, str(video))
@@ -533,23 +515,6 @@ class H(BaseHTTPRequestHandler):
                     "name": "SeedVR2VideoUpscalerOffload",
                     "display_name": "SeedVR2 Video Upscaler (offload / chunked)",
                 }
-            if (
-                node in (None, "ImageSharpenChunked")
-                and not getattr(ARGS, "no_rcas_node", False)
-                and not getattr(ARGS, "no_offload_node", False)
-            ):
-                oi["ImageSharpenChunked"] = {
-                    "input": {"required": {
-                        "image": [["IMAGE"], {}],
-                        "strength": [["FLOAT", {"default": 0.25}], {}],
-                    }, "optional": {
-                        "chunk_size": [["INT", {"default": 8}], {}],
-                    }},
-                    "output": ["IMAGE"], "output_name": ["IMAGE"],
-                    "output_is_list": [False],
-                    "name": "ImageSharpenChunked",
-                    "display_name": "Image Sharpen RCAS (chunked)",
-                }
             self._json(oi)
         elif u.path.startswith("/view"):
             q = parse_qs(u.query)
@@ -591,7 +556,6 @@ if __name__ == "__main__":
     ap.add_argument("--fail-batch", type=int, default=None)
     ap.add_argument("--no-offload-node", action="store_true")
     ap.add_argument("--no-seedvr2-node", action="store_true")
-    ap.add_argument("--no-rcas-node", action="store_true")
     a = ap.parse_args()
     ARGS = a
     ARGS.work_dir = a.work_dir or os.path.join(a.input_dir, "_mock_out")

@@ -118,7 +118,7 @@ if [ -f "$SCRIPT_DIR/propainter_offload_node.py" ]; then
 fi
 if [ -f "$SCRIPT_DIR/seedvr2_offload_node.py" ]; then
   cp -f "$SCRIPT_DIR/seedvr2_offload_node.py" "$CUSTOM/seedvr2_offload_node.py"
-  echo "OK   установлены ноды SeedVR2VideoUpscalerOffload и ImageSharpenChunked ($CUSTOM/seedvr2_offload_node.py)"
+  echo "OK   установлена нода SeedVR2VideoUpscalerOffload ($CUSTOM/seedvr2_offload_node.py)"
 fi
 
 # Нода FILM VFI (модель для больших движений) нужна для режима морфа стыка.

@@ -2870,7 +2870,7 @@ def test_seedvr2_offload_node_and_workflows():
     """Validates SeedVR2/RCAS workflow JSONs and tests SeedVR2VideoUpscalerOffload chunking, overlap blend, ProgressBar & OOM shrink."""
     import importlib, types, unittest.mock as mock
 
-    for wf_name in ("seedvr2_upscale_offload_api.json", "rcas_sharpen_offload_api.json", "seedvr2_upscale_offload_safe.json"):
+    for wf_name in ("seedvr2_upscale_offload_api.json", "seedvr2_upscale_offload_safe.json"):
         wf_path = os.path.join(REPO, wf_name)
         assert os.path.isfile(wf_path), wf_name
         data = json.load(open(wf_path, encoding="utf-8"))
@@ -3038,13 +3038,11 @@ def test_seedvr2_offload_node_and_workflows():
         assert res_t.shape == (15, 24, 16, 3)
         assert call_log[0][0] == 10 and call_log[1][0] < 10  # adaptive chunk shrink on OOM
         assert pbar_updates and pbar_updates[-1] == (15, 15)
-        sh = smod.ImageSharpenChunked()
-        sh_t, = sh.sharpen(FakeTensor((6, 24, 16, 3)), strength=0.3, chunk_size=4)
-        assert sh_t.shape == (6, 24, 16, 3)
+        assert "ImageSharpenChunked" not in smod.NODE_CLASS_MAPPINGS
 
 
 def test_auto_rcas_and_upscale_pipeline(tmp_path):
-    """Covers compute_auto_rcas, join --upscale seedvr2/cpu_rcas/cpu_cas (skipping native clips + caching), and standalone upscale subcommand."""
+    """Covers compute_auto_rcas, join --upscale seedvr2/cpu_cas (skipping native clips + caching), and standalone upscale subcommand."""
     import glob, socket, time, urllib.request
 
     # 1. Auto-RCAS strength calculation
@@ -3114,18 +3112,7 @@ def test_auto_rcas_and_upscale_pipeline(tmp_path):
         assert "cache hit (seedvr2 upscale):" in r2.stdout
         assert len(glob.glob(str(mock_work / "mock_seedvr2_*.mp4"))) == 1
 
-        # 2c. --upscale cpu_rcas & cpu_cas
-        out_rcas = str(tmp_path / "out_rcas.mp4")
-        r3 = _run_cli([
-            "join", "--input", c_small, c_native, "--out", out_rcas,
-            "--mode", "cut", "--width", "240", "--height", "426",
-            "--upscale", "cpu_rcas", "--rcas", "0.25",
-            "--comfy-url", f"http://127.0.0.1:{port}",
-            "--comfy-input", str(comfy_in), "--lang", "en", "-y",
-        ])
-        assert r3.returncode == 0, r3.stderr + r3.stdout
-        assert len(glob.glob(str(mock_work / "mock_rcas_*.mp4"))) == 1
-
+        # 2c. --upscale cpu_cas (fast CPU Lanczos + CAS)
         out_cas = str(tmp_path / "out_cas.mp4")
         r4 = _run_cli([
             "join", "--input", c_small, c_native, "--out", out_cas,
@@ -3170,7 +3157,7 @@ def test_auto_rcas_and_upscale_pipeline(tmp_path):
 
 
 def test_unified_fit_and_upscale_dialog(tmp_path):
-    """Unified Fit+Upscale dialog shows 8..11 right under 1..7, supports direct 8..11 and combos like 7+11 / 7+seedvr2."""
+    """Unified Fit+Upscale dialog shows 8..10 right under 1..7, supports direct 8..10 and combos like 7+10 / 7+seedvr2."""
     import io, unittest.mock as mock
     from contextlib import redirect_stdout
 
@@ -3193,7 +3180,7 @@ def test_unified_fit_and_upscale_dialog(tmp_path):
         w, h, _ = jc.prompt_target_format(infos_1080, a1, REPO, lang="en")
     out1 = buf1.getvalue()
     assert (w, h) == (1080, 1920)
-    assert "8) cpu" in out1 and "9) cpu_cas" in out1 and "10) cpu_rcas" in out1 and "11) seedvr2" in out1
+    assert "8) cpu" in out1 and "9) cpu_cas" in out1 and "10) seedvr2" in out1 and "cpu_rcas" not in out1
     assert a1.fit == "stretch"
     assert a1.upscale == "cpu_cas"
 
@@ -3210,7 +3197,7 @@ def test_unified_fit_and_upscale_dialog(tmp_path):
         _fps_pick_explicit=False, _fit_explicit=False,
         _crop_anchor_explicit=False, _interp_explicit=False, _upscale_explicit=False,
     )
-    ans2 = iter(["2", "7+11"])  # only 2 answers needed: target resolution + combo
+    ans2 = iter(["2", "7+10"])  # only 2 answers needed: target resolution + combo
     with mock.patch("builtins.input", side_effect=lambda _="": next(ans2)):
         w2, h2, _ = jc.prompt_target_format(infos_720_1080, a2, REPO, lang="en")
     assert (w2, h2) == (1080, 1920)
@@ -3233,3 +3220,144 @@ def test_unified_fit_and_upscale_dialog(tmp_path):
     rep_cas = json.load(open(str(tmp_path / "out_cas_resize.report.json"), encoding="utf-8"))
     assert rep_cas["clips"][0]["upscale"]["backend"] == "cpu_cas"
     assert rep_cas["clips"][1]["upscale"] is None
+
+def test_single_clip_interactive_dialog(tmp_path):
+    """Single-clip dialog prompts smooth [N/y], fps, size, and upscale (cpu/cpu_cas/seedvr2) or fit on downscale."""
+    import glob, socket, time, urllib.request
+    c_solo = str(tmp_path / "solo_160x284.mp4")
+    _make_clip(c_solo, "red", frames=8, w=160, h=284, fps=24)
+
+    # 1. Single clip without CLI params: smooth=N, fps=48 (minterpolate), size=240x426 (cpu_cas) -> works offline without ComfyUI!
+    out_up_fps = str(tmp_path / "solo_up_fps.mp4")
+    r1 = _run_cli(
+        ["--input", c_solo, "--out", out_up_fps, "--log", "--lang", "en"],
+        stdin_text="n\n48\n2\n240x426\n2\n",
+    )
+    assert r1.returncode == 0, r1.stderr + r1.stdout
+    assert "Single input clip:" in r1.stdout
+    assert "smooth (repair internal jumps/cuts) [N/y]:" in r1.stdout
+    assert "cpu_cas" in r1.stdout and "seedvr2" in r1.stdout and "cpu_rcas" not in r1.stdout
+    rep1 = json.load(open(str(tmp_path / "solo_up_fps.report.json"), encoding="utf-8"))
+    assert (rep1["output"]["width"], rep1["output"]["height"]) == (240, 426)
+    assert abs(rep1["output"]["fps"] - 48.0) < 0.2
+    assert rep1["clips"][0]["upscale"]["backend"] == "cpu_cas"
+
+    # 2. Downscale with aspect difference + smooth=y on a single clip containing a sharp internal cut
+    p1 = str(tmp_path / "part1.mp4")
+    p2 = str(tmp_path / "part2.mp4")
+    c_jump = str(tmp_path / "solo_with_jump.mp4")
+    _make_clip(p1, "red", frames=16, w=160, h=284, fps=24)
+    _make_clip(p2, "blue", frames=16, w=160, h=284, fps=24)
+    r_cat = _run_cli(["join", "--input", p1, p2, "--out", c_jump, "--mode", "cut", "-y"])
+    assert r_cat.returncode == 0, r_cat.stderr + r_cat.stdout
+
+    out_sm_crop = str(tmp_path / "solo_sm_crop.mp4")
+    # smooth=y, fps=Enter (24), size=160x240 (smaller -> offers fit), fit=1 (center crop)
+    r2 = _run_cli(
+        ["--input", c_jump, "--out", out_sm_crop, "--log", "--lang", "en"],
+        stdin_text="y\n\n160x240\n1\n",
+    )
+    assert r2.returncode == 0, r2.stderr + r2.stdout
+    assert "choose fit into 160x240" in r2.stdout
+    assert "Upscale choice" not in r2.stdout
+    rep2 = json.load(open(str(tmp_path / "solo_sm_crop.report.json"), encoding="utf-8"))
+    assert rep2["smooth"] is True
+    if jc.np is not None:
+        assert len(rep2["seams"]) == 1
+    assert (rep2["output"]["width"], rep2["output"]["height"]) == (160, 240)
+
+    # 3. Single clip with smooth=y + fps=48 (rife) + size=240x426 (seedvr2) via mock ComfyUI
+    comfy_in = tmp_path / "comfy_in"
+    comfy_in.mkdir()
+    mock_work = tmp_path / "mock_work"
+    mock_work.mkdir()
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    proc = subprocess.Popen(
+        [
+            sys.executable, os.path.join(REPO, "mock_comfy.py"), str(port),
+            "--input-dir", str(comfy_in), "--work-dir", str(mock_work),
+        ],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    )
+    try:
+        for _ in range(30):
+            try:
+                urllib.request.urlopen(f"http://127.0.0.1:{port}/object_info/SeedVR2VideoUpscalerOffload", timeout=1)
+                break
+            except Exception:
+                time.sleep(0.1)
+        out_full = str(tmp_path / "solo_full_ai.mp4")
+        # smooth=y, fps=48 -> 3 (rife), size=240x426 -> 3 (seedvr2)
+        r3 = _run_cli(
+            [
+                "--input", c_jump, "--out", out_full,
+                "--comfy-url", f"http://127.0.0.1:{port}",
+                "--comfy-input", str(comfy_in), "--log", "--lang", "en",
+            ],
+            stdin_text="y\n48\n3\n240x426\n3\n",
+        )
+        assert r3.returncode == 0, r3.stderr + r3.stdout
+        assert len(glob.glob(str(mock_work / "mock_seedvr2_*.mp4"))) == 1
+        rep3 = json.load(open(str(tmp_path / "solo_full_ai.report.json"), encoding="utf-8"))
+        assert rep3["smooth"] is True
+        if jc.np is not None:
+            assert len(rep3["seams"]) == 1
+        assert rep3["clips"][0]["upscale"]["backend"] == "seedvr2"
+        assert (rep3["output"]["width"], rep3["output"]["height"]) == (240, 426)
+        assert abs(rep3["output"]["fps"] - 48.0) < 0.2
+    finally:
+        proc.terminate()
+        proc.wait(timeout=5)
+
+    # 4. Explicit CLI params skip the single-clip dialog; EOF stdin falls back safely
+    out_cli = str(tmp_path / "solo_explicit.mp4")
+    r4 = _run_cli(["--input", c_solo, "--out", out_cli, "--width", "160", "--height", "284", "--lang", "en"], stdin_text="")
+    assert r4.returncode == 0, r4.stderr + r4.stdout
+    assert "Single input clip:" not in r4.stdout
+
+    out_eof = str(tmp_path / "solo_eof.mp4")
+    r5 = _run_cli(["--input", c_solo, "--out", out_eof, "--lang", "en"], stdin_text="")
+    assert r5.returncode == 0, r5.stderr + r5.stdout
+    assert "using default settings for single clip" in r5.stdout
+
+    # 5. Direct in-process check of smooth + upscale + fps repair path (works even without numpy)
+    import unittest.mock as mock
+    out_inproc = str(tmp_path / "solo_inproc_sm.mp4")
+    fake_seams = [{
+        "index": 0, "frame": 15, "time_sec": 0.667,
+        "from": "solo_with_jump.mp4#f15", "to": "solo_with_jump.mp4#f16",
+        "psnr_db": 8.5, "mae": 95.0, "matched": False, "shifted": False,
+        "a_index": 15, "b_index": 16, "ssim": 0.1, "zncc": 0.0, "dluma": 20.0,
+        "shift_dx": 0, "shift_dy": 0, "intra_mae": 1.0, "intra_ssim": 0.99,
+        "jump_ratio": 95.0, "ssim_drop": 0.89, "zone": 0, "action": "hard_cut", "class": "different",
+    }]
+    a_inproc = argparse.Namespace(
+        lang="en", lang_resolved="en", input_dir="clips", input=[c_jump], pattern=None,
+        out=out_inproc, overwrite=True, report=str(tmp_path / "solo_inproc_sm.report.json"),
+        match_db=30.0, mode="auto", seam_vfi="none", seam_mode="auto", seam_multiplier=None,
+        seam_preset=None, seam_override=None, no_auto_morph=False,
+        seam_search=8, xfade_ms=250, fade_ms=250, dip_ms=60, no_audio_crossfade=False, audio_fade_ms=None,
+        morph_audio="auto", comfy_url="http://127.0.0.1:8188", comfy_input=None,
+        workflow=None, rife_k=24, black_thresh=16.0, no_trim_black=False,
+        width=None, height=None, fit="pad", crop_anchor="center", max_stretch=None,
+        outpaint_workflow=None, upscale="cpu", rcas="auto", upscale_workflow=None,
+        fps=None, keep_temp=False, interp="dup", fps_pick="first", rife_chunk=48,
+        fps_workflow=None, cache_dir=None, no_cache=True, min_gap=None, interactive=False,
+        _width_explicit=False, _height_explicit=False, _fps_explicit=False,
+        _fps_pick_explicit=False, _fit_explicit=False, _crop_anchor_explicit=False,
+        _interp_explicit=False, _upscale_explicit=False, _mode_explicit=False,
+        _seam_vfi_explicit=False, _dip_ms_explicit=False, _rife_chunk_explicit=False,
+        _outpaint_workflow_explicit=False, _upscale_workflow_explicit=False,
+    )
+    ans_inproc = iter(["y", "48", "2", "240x426", "2"])  # smooth=y, fps=48(minterpolate), size=240x426(cpu_cas)
+    with mock.patch("builtins.input", side_effect=lambda _="": next(ans_inproc)), \
+         mock.patch.object(jc, "detect_internal_seams", return_value=fake_seams):
+        jc.join(a_inproc)
+    rep_inproc = json.load(open(str(tmp_path / "solo_inproc_sm.report.json"), encoding="utf-8"))
+    assert rep_inproc["smooth"] is True
+    assert len(rep_inproc["seams"]) == 1
+    assert rep_inproc["seams"][0]["action"] == "soft_fade"
+    assert (rep_inproc["output"]["width"], rep_inproc["output"]["height"]) == (240, 426)
+    assert abs(rep_inproc["output"]["fps"] - 48.0) < 0.2

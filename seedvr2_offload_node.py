@@ -14,8 +14,6 @@
     считает опциональный RCAS-sharpen прямо на маленьком чанке (batch=8), хранит
     накопленные кадры в uint8 (в 4 раза меньше RAM), сбрасывает кэш между окнами
     и автоматически сжимает chunk_size при CUDA OOM.
-  - ImageSharpenChunked: отдельный чанковый RCAS для пайплайнов без SeedVR2
-    (напр. CPU lanczos + GPU RCAS), обрабатывает батчами по 8 кадров без OOM.
 """
 import gc
 import importlib
@@ -511,40 +509,10 @@ class SeedVR2VideoUpscalerOffload:
         return (out_tensor,)
 
 
-class ImageSharpenChunked:
-    """Чанковый RCAS sharpen для IMAGE (не уходит в OOM на 8 GB VRAM при длинных роликах)."""
-
-    @classmethod
-    def INPUT_TYPES(cls):
-        return {
-            "required": {
-                "image": ("IMAGE",),
-                "strength": ("FLOAT", {"default": 0.25, "min": 0.0, "max": 2.0, "step": 0.05}),
-            },
-            "optional": {
-                "chunk_size": ("INT", {"default": 8, "min": 1, "max": 128}),
-            },
-        }
-
-    RETURN_TYPES = ("IMAGE",)
-    RETURN_NAMES = ("IMAGE",)
-    FUNCTION = "sharpen"
-    CATEGORY = "image/postprocessing"
-
-    def sharpen(self, image, strength=0.25, chunk_size=8):
-        if float(strength) <= 1e-4:
-            return (image,)
-        res = _rcas_sharpen_chunked(image, float(strength), chunk_size=int(chunk_size))
-        _free_vram(collect_gc=True)
-        return (res,)
-
-
 NODE_CLASS_MAPPINGS = {
     "SeedVR2VideoUpscalerOffload": SeedVR2VideoUpscalerOffload,
-    "ImageSharpenChunked": ImageSharpenChunked,
 }
 
 NODE_DISPLAY_NAME_MAPPINGS = {
     "SeedVR2VideoUpscalerOffload": "SeedVR2 Video Upscaler (offload / chunked)",
-    "ImageSharpenChunked": "Image Sharpen RCAS (chunked)",
 }
