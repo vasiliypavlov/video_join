@@ -3252,12 +3252,14 @@ def test_single_clip_interactive_dialog(tmp_path):
     assert r_cat.returncode == 0, r_cat.stderr + r_cat.stdout
 
     out_sm_crop = str(tmp_path / "solo_sm_crop.mp4")
-    # smooth=y, fps=Enter (24), size=160x240 (smaller -> offers fit), fit=1 (center crop)
+    # smooth=y -> auto (1), fps=Enter (24), size=160x240 (smaller -> offers fit), fit=1 (center crop)
     r2 = _run_cli(
         ["--input", c_jump, "--out", out_sm_crop, "--log", "--lang", "en"],
-        stdin_text="y\n\n160x240\n1\n",
+        stdin_text="y\n1\n\n160x240\n1\n",
     )
     assert r2.returncode == 0, r2.stderr + r2.stdout
+    assert "Choose smooth mode:" in r2.stdout
+    assert "1) auto" in r2.stdout and "2) morph" in r2.stdout and "3) rife" in r2.stdout and "4) film" in r2.stdout
     assert "choose fit into 160x240" in r2.stdout
     assert "Upscale choice" not in r2.stdout
     rep2 = json.load(open(str(tmp_path / "solo_sm_crop.report.json"), encoding="utf-8"))
@@ -3289,19 +3291,20 @@ def test_single_clip_interactive_dialog(tmp_path):
             except Exception:
                 time.sleep(0.1)
         out_full = str(tmp_path / "solo_full_ai.mp4")
-        # smooth=y, fps=48 -> 3 (rife), size=240x426 -> 3 (seedvr2)
+        # smooth=y -> film (4), fps=48 -> 3 (rife), size=240x426 -> 3 (seedvr2)
         r3 = _run_cli(
             [
                 "--input", c_jump, "--out", out_full,
                 "--comfy-url", f"http://127.0.0.1:{port}",
                 "--comfy-input", str(comfy_in), "--log", "--lang", "en",
             ],
-            stdin_text="y\n48\n3\n240x426\n3\n",
+            stdin_text="y\nfilm\n48\n3\n240x426\n3\n",
         )
         assert r3.returncode == 0, r3.stderr + r3.stdout
         assert len(glob.glob(str(mock_work / "mock_seedvr2_*.mp4"))) == 1
         rep3 = json.load(open(str(tmp_path / "solo_full_ai.report.json"), encoding="utf-8"))
         assert rep3["smooth"] is True
+        assert rep3["vfi_backend"] == "film"
         if jc.np is not None:
             assert len(rep3["seams"]) == 1
         assert rep3["clips"][0]["upscale"]["backend"] == "seedvr2"
@@ -3351,7 +3354,7 @@ def test_single_clip_interactive_dialog(tmp_path):
         _seam_vfi_explicit=False, _dip_ms_explicit=False, _rife_chunk_explicit=False,
         _outpaint_workflow_explicit=False, _upscale_workflow_explicit=False,
     )
-    ans_inproc = iter(["y", "48", "2", "240x426", "2"])  # smooth=y, fps=48(minterpolate), size=240x426(cpu_cas)
+    ans_inproc = iter(["y", "auto", "48", "2", "240x426", "2"])  # smooth=y(auto), fps=48(minterpolate), size=240x426(cpu_cas)
     with mock.patch("builtins.input", side_effect=lambda _="": next(ans_inproc)), \
          mock.patch.object(jc, "detect_internal_seams", return_value=fake_seams):
         jc.join(a_inproc)
@@ -3361,3 +3364,23 @@ def test_single_clip_interactive_dialog(tmp_path):
     assert rep_inproc["seams"][0]["action"] == "soft_fade"
     assert (rep_inproc["output"]["width"], rep_inproc["output"]["height"]) == (240, 426)
     assert abs(rep_inproc["output"]["fps"] - 48.0) < 0.2
+
+    # 6. Unit checks for all 4 smooth sub-options: auto / morph / rife / film
+    for choice, exp_seam_mode, exp_vfi in [
+        ("auto", "auto", "none"),
+        ("morph", "morph", "film"),
+        ("rife", "auto", "rife"),
+        ("film", "auto", "film"),
+    ]:
+        a_sm = argparse.Namespace(
+            mode="auto", seam_mode="auto", seam_vfi="none", workflow=None, user_workflow=None,
+            fit="pad", crop_anchor="center", upscale="cpu", outpaint_workflow=None,
+            upscale_workflow=None, interp="dup", fps_workflow=None,
+            _interp_explicit=False,
+        )
+        ans_sm = iter(["y", choice, "", ""])
+        with mock.patch("builtins.input", side_effect=lambda _="": next(ans_sm)):
+            jc.prompt_single_clip_dialog({"name": "solo.mp4", "width": 720, "height": 1280, "fps": 24.0, "frames": 24, "duration": 1.0}, a_sm, REPO, lang="ru")
+        assert a_sm._single_smooth is True
+        assert a_sm.seam_mode == exp_seam_mode
+        assert a_sm.seam_vfi == exp_vfi

@@ -3446,6 +3446,78 @@ def prompt_single_clip_dialog(info, args, here, lang="en"):
             break
         print(_tr(lang, "  Enter y or n (Enter=N).", "  Введите y или n (Enter=N)."))
 
+    if args._single_smooth and not eof_hit:
+        print(_tr(
+            lang,
+            "Choose smooth mode:",
+            "Выберите режим smooth:",
+        ))
+        print(_tr(
+            lang,
+            "  1) auto  - smart CPU smoothing on jumps (no ComfyUI required) [default]",
+            "  1) auto  - умное сглаживание на CPU (без ComfyUI) [по умолч.]",
+        ))
+        print(_tr(
+            lang,
+            "  2) morph - AI morph bridge without trimming via ComfyUI (FILM)",
+            "  2) morph - ИИ морф-мост без обрезки через ComfyUI (FILM)",
+        ))
+        print(_tr(
+            lang,
+            "  3) rife  - AI RIFE interpolation across jumps via ComfyUI (faster)",
+            "  3) rife  - нейросеть RIFE на скачках через ComfyUI (быстрее)",
+        ))
+        print(_tr(
+            lang,
+            "  4) film  - AI Google FILM interpolation across jumps via ComfyUI (higher quality)",
+            "  4) film  - нейросеть Google FILM на скачках через ComfyUI (выше качество)",
+        ))
+        while True:
+            try:
+                sm_mode_raw = input(_tr(
+                    lang,
+                    "Smooth mode [1..4 or name, Enter=auto]: ",
+                    "Режим smooth [1..4 или имя, Enter=auto]: ",
+                )).strip().lower()
+            except EOFError:
+                eof_hit = True
+                break
+            except KeyboardInterrupt:
+                raise SystemExit(_tr(lang, "Aborted by user", "Прервано пользователем"))
+            if sm_mode_raw in ("", "1", "auto"):
+                args.mode = "auto"
+                args.seam_mode = "auto"
+                args.seam_vfi = "none"
+                args.workflow = None
+                args.user_workflow = None
+                break
+            if sm_mode_raw in ("2", "morph"):
+                args.mode = "auto"
+                args.seam_mode = "morph"
+                args.seam_vfi = "film"
+                args.workflow = os.path.join(here, SEAM_WORKFLOWS[("morph", "film")])
+                args.user_workflow = None
+                break
+            if sm_mode_raw in ("3", "rife", "ripe"):
+                args.mode = "auto"
+                args.seam_mode = "auto"
+                args.seam_vfi = "rife"
+                args.workflow = os.path.join(here, SEAM_WORKFLOWS[("morph", "rife")])
+                args.user_workflow = None
+                break
+            if sm_mode_raw in ("4", "film"):
+                args.mode = "auto"
+                args.seam_mode = "auto"
+                args.seam_vfi = "film"
+                args.workflow = os.path.join(here, SEAM_WORKFLOWS[("morph", "film")])
+                args.user_workflow = None
+                break
+            print(_tr(
+                lang,
+                "  Enter 1..4 or auto / morph / rife / film.",
+                "  Введите 1..4 или auto / morph / rife / film.",
+            ))
+
     # 2. fps: <src_fps>
     if not eof_hit:
         fps_prompt = _tr(
@@ -3598,6 +3670,10 @@ def prompt_single_clip_dialog(info, args, here, lang="en"):
         replay = []
         if args._single_smooth:
             replay.append("smooth")
+            if getattr(args, "seam_mode", "auto") == "morph":
+                replay.extend(["--seam-mode", "morph", "--seam-vfi", getattr(args, "seam_vfi", "film")])
+            elif getattr(args, "seam_vfi", "none") != "none":
+                replay.extend(["--seam-vfi", args.seam_vfi])
         if (width, height) != (src_w, src_h):
             replay.extend(["--width", str(width), "--height", str(height)])
             if _clip_fit_stats(src_w, src_h, width, height)["pad_gap"] >= 2:
