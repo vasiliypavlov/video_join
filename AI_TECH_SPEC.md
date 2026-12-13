@@ -588,47 +588,6 @@ audio_matches_video  True (в обоих)
 
 ---
 
-## Memory Management & `propainter_offload_node.py` (8 GB VRAM Architecture)
-
-### 🇬🇧 English Specification
-
-#### Problem Statement (Why Standard `ProPainterOutpaint` Fails on 8 GB VRAM)
-Standard ComfyUI `ProPainterOutpaint` wrappers fail with CUDA Out-Of-Memory (OOM) errors on 8 GB GPUs even when `subvideo_length` is reduced and `fp16` is enabled. The root causes are:
-1. **Full-Sequence Tensor Retention:** Standard implementations keep the entire decoded frame sequence, masks, optical flow (`RAFT`), and feature propagation tensors resident in VRAM simultaneously across all subvideo chunks instead of offloading completed chunks to system RAM.
-2. **ComfyUI `model_management` vs. PyTorch Caching:** ComfyUI's global memory manager does not automatically flush PyTorch's reserved CUDA allocator blocks between internal sub-stages of a monolithic custom node (`RAFT` optical flow -> `Recurrent Flow Completion` -> `Transformer Propagation`).
-3. **Naïve Offload Fallacy:** Simply enabling global ComfyUI offloading flags (`--lowvram` / `--novram`) does not fix OOM inside `ProPainterOutpaint` because the memory spike occurs inside the node's internal Python loop over video tensors rather than during model weight loading.
-
-#### Solution Architecture (`propainter_offload_node.py`)
-`propainter_offload_node.py` solves the 8 GB VRAM bottleneck through explicit stage-level memory lifecycle control:
-* **Immediate CPU Offloading:** Intermediate output frames and processed subvideo chunks are explicitly moved to system RAM (`.to('cpu')`) immediately after each subvideo pass completes, keeping only the active working window in VRAM.
-* **Sub-Stage Model Eviction & Cache Flushing:** Heavy sub-models (`RAFT`, flow completion, and transformer weights) are explicitly moved between `cuda` and `cpu` per execution stage, followed by `gc.collect()` and `torch.cuda.empty_cache()` to prevent allocator fragmentation.
-* **Safe Chunked Boundary Outpainting:** Configured specifically for edge expansion (`15–35 px` margins via `width_scale` / `height_scale` with `subvideo_length=40` and `fp16`), allowing seamless resolution matching between mismatched video clips on consumer 8 GB GPUs without triggering `VHS_BatchManager` deadlocks or OOM crashes.
-
-#### Guidelines for AI Assistants Modifying This Code
-* **Do NOT remove explicit `.to('cpu')` calls or `torch.cuda.empty_cache()` barriers** when refactoring `propainter_offload_node.py`; doing so will reintroduce OOM crashes on 8 GB cards even if the code passes syntax and high-VRAM tests.
-* **Preserve tensor device alignment:** Any newly added tensor operations inside the chunk loop must explicitly match the current stage device (`cuda` during inference, `cpu` during accumulation/concatenation).
-
----
-
-### 🇷🇺 Русская спецификация
-
-#### Суть проблемы (почему стандартный `ProPainterOutpaint` падает на 8 ГБ VRAM)
-Стандартные обертки `ProPainterOutpaint` в ComfyUI вызывают ошибку `CUDA Out of Memory (OOM)` на видеокартах с 8 ГБ памяти даже при уменьшении `subvideo_length` и включенном `fp16`. Основные причины:
-1. **Удержание всей последовательности в VRAM:** Стандартная нода держит весь массив кадров, масок, оптического потока (`RAFT`) и промежуточных тензоров в видеопамяти целиком на протяжении всех батчей, вместо того чтобы выгружать обработанные фрагменты в системную ОЗУ.
-2. **Конфликт `model_management` и кэша PyTorch:** Встроенный менеджер памяти ComfyUI не очищает зарезервированные блоки аллокатора PyTorch между внутренними этапами монолитной ноды (`RAFT` -> `Flow Completion` -> `Transformer Propagation`).
-3. **Неэффективность стандартных флагов ComfyUI:** Глобальные режимы запуска (`--lowvram` / `--novram`) не решают проблему, так как пик потребления памяти возникает внутри внутреннего цикла обработки видеотензоров самой ноды, а не при загрузке весов модели.
-
-#### Архитектура решения (`propainter_offload_node.py`)
-Узел `propainter_offload_node.py` устраняет нехватку видеопамяти за счет жесткого поэтапного управления жизненным циклом тензоров и моделей:
-* **Немедленная выгрузка в ОЗУ (`.to('cpu')`):** Обработанные чанки кадров (subvideo) принудительно переносятся в системную память сразу после завершения прохода, оставляя в VRAM только текущее рабочее окно.
-* **Поэтапная ротация весов и сброс кэша:** Тяжелые компоненты пайплайна (`RAFT`, генератор потока, трансформер) загружаются на GPU строго на время своего этапа и выгружаются обратно на CPU с принудительным вызовом `gc.collect()` и `torch.cuda.empty_cache()`.
-* **Безопасный аутпейнтинг краев:** Оптимизировано для расширения границ кадра (`15–35 px` через `width_scale` / `height_scale` при `subvideo_length=40` и `fp16`), что позволяет выравнивать разрешения разнородных клипов на 8 ГБ VRAM без зависаний `VHS_BatchManager` и вылетов по памяти.
-
-#### Правила для ИИ-моделей при доработке этого модуля
-* **Не удаляйте принудительные переводы `.to('cpu')` и барьеры `torch.cuda.empty_cache()`** при рефакторинге `propainter_offload_node.py` — их удаление вернет вылеты по памяти на 8 ГБ видеокартах, даже если код успешно проходит тесты на серверных GPU.
-* **Контролируйте устройство (device) тензоров:** Любые новые операции внутри цикла обработки батчей должны строго соответствовать устройству текущего этапа (`cuda` на этапе инференса, `cpu` на этапе накопления и склейки итогового видеоряда).
-
----
 ## Лицензия
 
 Данный скрипт и файлы пакета распространяются по лицензии **GPL** (GNU General Public

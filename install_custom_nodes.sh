@@ -110,10 +110,15 @@ check_pack() {
 check_pack "ComfyUI-VideoHelperSuite" "ComfyUI-VideoHelperSuite"
 check_pack "ComfyUI_essentials"       "ComfyUI_essentials"
 check_pack "ComfyUI_ProPainter_Nodes" "ComfyUI_ProPainter_Nodes"
+check_pack "ComfyUI-SeedVR2_VideoUpscaler" "ComfyUI-SeedVR2_VideoUpscaler"
 
 if [ -f "$SCRIPT_DIR/propainter_offload_node.py" ]; then
   cp -f "$SCRIPT_DIR/propainter_offload_node.py" "$CUSTOM/propainter_offload_node.py"
   echo "OK   установлена нода ProPainterOutpaintOffload ($CUSTOM/propainter_offload_node.py)"
+fi
+if [ -f "$SCRIPT_DIR/seedvr2_offload_node.py" ]; then
+  cp -f "$SCRIPT_DIR/seedvr2_offload_node.py" "$CUSTOM/seedvr2_offload_node.py"
+  echo "OK   установлены ноды SeedVR2VideoUpscalerOffload и ImageSharpenChunked ($CUSTOM/seedvr2_offload_node.py)"
 fi
 
 # Нода FILM VFI (модель для больших движений) нужна для режима морфа стыка.
@@ -144,7 +149,7 @@ cat <<'EOF'
 Готово. Дальше:
   1. Перезапустите ComfyUI.
   2. Скопируйте оба ролика в каталог ComfyUI/input/.
-  3. Для аутпейнта в UI можно загрузить propainter_outpaint_offload_safe.json, либо запускайте join_clips.py.
+  3. Для аутпейнта/апскейла в UI можно загрузить propainter_outpaint_offload_safe.json и seedvr2_upscale_offload_safe.json, либо запускайте join_clips.py.
   4. В узлах "Video A (first)" и "Video B (second)" выберите свои файлы.
   5. Проверьте K (длина перехода) и M (множитель RIFE), затем Queue.
 

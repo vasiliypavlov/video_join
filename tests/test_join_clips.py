@@ -1106,7 +1106,7 @@ def test_resolution_and_fps_selection_dialog(tmp_path):
     out_custom = str(tmp_path / "out_custom.mp4")
     r = _run_cli(
         ["join", "--input", c1, c2, "--out", out_custom, "--mode", "cut", "--log", "--lang", "en"],
-        stdin_text="320x240\n2\n2\n2\n",
+        stdin_text="320x240\n2\n1\n2\n2\n",
     )
     assert r.returncode == 0, r.stderr + r.stdout
     assert "Clip resolutions differ -> choose target output resolution:" in r.stdout
@@ -1177,7 +1177,7 @@ def test_resolution_and_fps_selection_dialog(tmp_path):
         interactive=False, overwrite=True,
         _fps_pick_explicit=False, _fit_explicit=False, _interp_explicit=False,
     )
-    answers_man = iter(["2", "2", "3"])
+    answers_man = iter(["2", "1", "2", "3"])
     with mock.patch("builtins.input", side_effect=lambda _="": next(answers_man)):
         w, h, fps_val = jc.prompt_target_format(infos_mix, a_man, jc.os.path.dirname(jc.__file__), lang="ru")
     assert (w, h, fps_val) == (1280, 720, 30.0)
@@ -2785,3 +2785,451 @@ def test_offload_progressbar_and_comfy_eta_display(tmp_path):
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_stretch_fit_and_max_stretch(tmp_path):
+    """Covers --fit stretch, stretch_pct stats, interactive default for small jitter (720x1310->720x1280), and --max-stretch fallback."""
+    import io, unittest.mock as mock
+    from contextlib import redirect_stdout
+
+    st_small = jc._clip_fit_stats(720, 1310, 720, 1280)
+    assert 2.0 < st_small["stretch_pct"] < 3.0
+    assert jc.resolve_clip_fit("stretch", st_small, max_stretch=5.0) == "stretch"
+
+    st_big = jc._clip_fit_stats(320, 180, 180, 320)
+    assert st_big["stretch_pct"] > 50.0
+    assert jc.resolve_clip_fit("stretch", st_big, max_stretch=5.0) in ("crop", "blur")
+
+    # Interactive dialog picks 7) stretch by default [Enter] when aspect drift <= 5%
+    infos_gigachat = [
+        {"width": 720, "height": 1280, "fps": 24.0},
+        {"width": 720, "height": 1310, "fps": 24.0},
+    ]
+    a_def = argparse.Namespace(
+        width=None, height=None, fps=None, fps_pick="first",
+        fit="pad", crop_anchor="center", upscale="cpu", outpaint_workflow=None,
+        upscale_workflow=None, interp="dup", fps_workflow=None, mode="auto",
+        interactive=False, overwrite=False,
+        _fps_pick_explicit=False, _fit_explicit=False,
+        _crop_anchor_explicit=False, _interp_explicit=False, _upscale_explicit=False,
+    )
+    ans = iter(["1", ""])  # pick 720x1280 + Enter (default=stretch)
+    buf = io.StringIO()
+    with redirect_stdout(buf), mock.patch("builtins.input", side_effect=lambda _="": next(ans)):
+        w, h, _fps = jc.prompt_target_format(infos_gigachat, a_def, REPO, lang="en")
+    out_txt = buf.getvalue()
+    assert (w, h) == (720, 1280)
+    assert "7) stretch" in out_txt
+    assert a_def.fit == "stretch"
+
+    # Pixel verification: stacked 160x300 (top red, bottom blue) stretched to 160x284 keeps both colors without bars
+    stacked = str(tmp_path / "stacked_160x300.mp4")
+    subprocess.run([
+        "ffmpeg", "-y", "-v", "error",
+        "-f", "lavfi", "-i", "color=c=red:s=160x150:r=24:d=0.25",
+        "-f", "lavfi", "-i", "color=c=blue:s=160x150:r=24:d=0.25",
+        "-filter_complex", "[0:v][1:v]vstack=inputs=2",
+        "-c:v", "libx264", "-pix_fmt", "yuv420p", stacked,
+    ], check=True)
+    ref = str(tmp_path / "ref_160x284.mp4")
+    _make_clip(ref, "green", frames=6, w=160, h=284, fps=24)
+
+    out_stretch = str(tmp_path / "out_stretch.mp4")
+    r = _run_cli([
+        "join", "--input", ref, stacked, "--out", out_stretch,
+        "--mode", "cut", "--width", "160", "--height", "284", "--fit", "stretch",
+        "--log", "--lang", "en", "-y",
+    ])
+    assert r.returncode == 0, r.stderr + r.stdout
+    info_s = jc.ffprobe(out_stretch)
+    assert (info_s["width"], info_s["height"]) == (160, 284)
+    # Inspect frame from second clip (frame index >= 6)
+    frm_raw = subprocess.check_output([
+        "ffmpeg", "-v", "error", "-i", out_stretch,
+        "-vf", "select=eq(n\\,7)", "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", "-",
+    ])
+    top_px = (frm_raw[(10 * 160 + 80) * 3], frm_raw[(10 * 160 + 80) * 3 + 1], frm_raw[(10 * 160 + 80) * 3 + 2])
+    bot_px = (frm_raw[(270 * 160 + 80) * 3], frm_raw[(270 * 160 + 80) * 3 + 1], frm_raw[(270 * 160 + 80) * 3 + 2])
+    assert top_px[0] > 180 and top_px[2] < 60, f"expected red top, got {top_px}"
+    assert bot_px[2] > 180 and bot_px[0] < 60, f"expected blue bottom, got {bot_px}"
+
+    # --max-stretch 1.0 triggers fallback from stretch (~5.6% for 160x300->160x284) to crop
+    out_maxs = str(tmp_path / "out_maxstretch.mp4")
+    rm = _run_cli([
+        "join", "--input", ref, stacked, "--out", out_maxs,
+        "--mode", "cut", "--width", "160", "--height", "284", "--fit", "stretch",
+        "--max-stretch", "1.0", "--log", "--lang", "en", "-y",
+    ])
+    assert rm.returncode == 0, rm.stderr + rm.stdout
+    assert "exceeds --max-stretch" in rm.stdout
+    repm = json.load(open(str(tmp_path / "out_maxstretch.report.json"), encoding="utf-8"))
+    assert repm["clips"][1]["fit"] == "crop"
+
+
+def test_seedvr2_offload_node_and_workflows():
+    """Validates SeedVR2/RCAS workflow JSONs and tests SeedVR2VideoUpscalerOffload chunking, overlap blend, ProgressBar & OOM shrink."""
+    import importlib, types, unittest.mock as mock
+
+    for wf_name in ("seedvr2_upscale_offload_api.json", "rcas_sharpen_offload_api.json", "seedvr2_upscale_offload_safe.json"):
+        wf_path = os.path.join(REPO, wf_name)
+        assert os.path.isfile(wf_path), wf_name
+        data = json.load(open(wf_path, encoding="utf-8"))
+        assert isinstance(data, dict)
+
+    # Pure-Python minimal numpy/torch/comfy stubs to exercise chunking, OOM retry, ProgressBar & RCAS logic
+    class FakeArray:
+        def __init__(self, shape, fill=0.0, dtype="float32"):
+            self.shape = tuple(shape)
+            self.dtype = dtype
+            self.fill = fill
+
+        def astype(self, dt):
+            return FakeArray(self.shape, self.fill, str(dt))
+
+        def __getitem__(self, idx):
+            if isinstance(idx, int):
+                return FakeArray(self.shape[1:], self.fill, self.dtype)
+            return self
+
+        def __mul__(self, other):
+            return FakeArray(self.shape, self.fill, self.dtype)
+
+        def __rmul__(self, other):
+            return self.__mul__(other)
+
+        def __add__(self, other):
+            return FakeArray(self.shape, self.fill, self.dtype)
+
+    class FakeTensor:
+        def __init__(self, shape, dtype="float32", device="cpu"):
+            self.shape = tuple(shape)
+            self.dtype = dtype
+            self.device = device
+
+        def __getitem__(self, idx):
+            if isinstance(idx, slice):
+                start, stop, step = idx.indices(self.shape[0])
+                n = max(0, (stop - start + (step - 1)) // step)
+                return FakeTensor((n,) + self.shape[1:], self.dtype, self.device)
+            if isinstance(idx, int):
+                return FakeTensor(self.shape[1:], self.dtype, self.device)
+            return self
+
+        def permute(self, *dims):
+            return FakeTensor(tuple(self.shape[d] for d in dims), self.dtype, self.device)
+
+        def float(self):
+            return FakeTensor(self.shape, "float32", self.device)
+
+        def cpu(self):
+            return FakeTensor(self.shape, self.dtype, "cpu")
+
+        def detach(self):
+            return self
+
+        def to(self, device=None, dtype=None):
+            return FakeTensor(self.shape, dtype or self.dtype, device or self.device)
+
+        def numpy(self):
+            return FakeArray(self.shape, dtype=self.dtype)
+
+        def copy_(self, _src):
+            return self
+
+        def __mul__(self, other):
+            return FakeTensor(self.shape, self.dtype, self.device)
+
+        def __rmul__(self, other):
+            return self.__mul__(other)
+
+        def __add__(self, other):
+            return FakeTensor(self.shape, self.dtype, self.device)
+
+        def __radd__(self, other):
+            return self.__add__(other)
+
+        def __truediv__(self, other):
+            return FakeTensor(self.shape, self.dtype, self.device)
+
+        def __neg__(self):
+            return self
+
+        def __rsub__(self, other):
+            return FakeTensor(self.shape, self.dtype, self.device)
+
+    fake_np = types.ModuleType("numpy")
+    fake_np.float32 = "float32"
+    fake_np.uint8 = "uint8"
+    fake_np.clip = lambda a, _lo, _hi: a
+
+    class _NoGrad:
+        def __enter__(self): return None
+        def __exit__(self, *a): return False
+
+    fake_torch = types.ModuleType("torch")
+    fake_torch.float32 = "float32"
+    fake_torch.uint8 = "uint8"
+    fake_torch.device = lambda d: types.SimpleNamespace(type=str(d))
+    fake_torch.cuda = types.SimpleNamespace(is_available=lambda: False, empty_cache=lambda: None, OutOfMemoryError=RuntimeError)
+    fake_torch.no_grad = lambda: _NoGrad()
+    fake_torch.empty = lambda shape, dtype="float32": FakeTensor(shape, dtype)
+    fake_torch.from_numpy = lambda arr: FakeTensor(arr.shape, arr.dtype)
+    fake_torch.clamp = lambda t, min=None, max=None: t
+    fake_torch.minimum = lambda a, b: a
+    fake_torch.maximum = lambda a, b: a
+    fake_torch.cat = lambda seq, dim=0: FakeTensor((sum(x.shape[0] for x in seq),) + seq[0].shape[1:])
+
+    fake_F = types.ModuleType("torch.nn.functional")
+    fake_F.pad = lambda x, pad, mode="replicate": FakeTensor((x.shape[0], x.shape[1], x.shape[2] + 2, x.shape[3] + 2))
+    fake_F.interpolate = lambda x, size=None, **kw: FakeTensor((x.shape[0], x.shape[1], size[0], size[1]))
+    fake_nn = types.ModuleType("torch.nn")
+    fake_nn.functional = fake_F
+    fake_torch.nn = fake_nn
+
+    pbar_updates = []
+    class FakePbar:
+        def __init__(self, total): self.total = total
+        def update_absolute(self, val, total): pbar_updates.append((val, total))
+
+    fake_comfy_utils = types.ModuleType("comfy.utils")
+    fake_comfy_utils.ProgressBar = FakePbar
+    fake_comfy_mm = types.ModuleType("comfy.model_management")
+    fake_comfy_mm.soft_empty_cache = lambda: None
+    fake_comfy_mm.unload_all_models = lambda: None
+    fake_comfy_mm.get_torch_device = lambda: types.SimpleNamespace(type="cpu")
+    fake_comfy = types.ModuleType("comfy")
+    fake_comfy.utils = fake_comfy_utils
+    fake_comfy.model_management = fake_comfy_mm
+
+    call_log = []
+    class FakeStockSeedVR2:
+        FUNCTION = "execute"
+        @classmethod
+        def execute(cls, image=None, batch_size=5, **kw):
+            n = int(image.shape[0])
+            call_log.append((n, batch_size))
+            if len(call_log) == 1 and n > 6:
+                raise RuntimeError("CUDA out of memory: allocation on device 0")
+            return FakeTensor((n, 24, 16, 3))
+
+    fake_nodes = types.ModuleType("nodes")
+    fake_nodes.NODE_CLASS_MAPPINGS = {"SeedVR2VideoUpscaler": FakeStockSeedVR2}
+
+    with mock.patch.dict(sys.modules, {
+        "numpy": fake_np,
+        "torch": fake_torch,
+        "torch.nn": fake_nn,
+        "torch.nn.functional": fake_F,
+        "comfy": fake_comfy,
+        "comfy.utils": fake_comfy_utils,
+        "comfy.model_management": fake_comfy_mm,
+        "nodes": fake_nodes,
+    }):
+        sys.modules.pop("seedvr2_offload_node", None)
+        smod = importlib.import_module("seedvr2_offload_node")
+        node = smod.SeedVR2VideoUpscalerOffload()
+        res_t, = node.upscale(
+            image=FakeTensor((15, 16, 12, 3)),
+            dit=object(), vae=object(),
+            resolution=16, max_resolution=24,
+            batch_size=5, chunk_size=10, chunk_overlap=2,
+            sharpen_strength=0.25, sharpen_batch=4, keep_ram_uint8=True,
+        )
+        assert res_t.shape == (15, 24, 16, 3)
+        assert call_log[0][0] == 10 and call_log[1][0] < 10  # adaptive chunk shrink on OOM
+        assert pbar_updates and pbar_updates[-1] == (15, 15)
+        sh = smod.ImageSharpenChunked()
+        sh_t, = sh.sharpen(FakeTensor((6, 24, 16, 3)), strength=0.3, chunk_size=4)
+        assert sh_t.shape == (6, 24, 16, 3)
+
+
+def test_auto_rcas_and_upscale_pipeline(tmp_path):
+    """Covers compute_auto_rcas, join --upscale seedvr2/cpu_rcas/cpu_cas (skipping native clips + caching), and standalone upscale subcommand."""
+    import glob, socket, time, urllib.request
+
+    # 1. Auto-RCAS strength calculation
+    assert jc.compute_auto_rcas(720, 1280, 1080, 1920, backend="seedvr2", edge_score=8.0) == 0.20
+    assert jc.compute_auto_rcas(720, 1280, 1080, 1920, backend="seedvr2", edge_score=2.0) == 0.25
+    assert jc.compute_auto_rcas(720, 1280, 1080, 1920, backend="seedvr2", edge_score=20.0) == 0.15
+    assert jc.compute_auto_rcas(720, 1280, 1080, 1920, backend="cpu_cas", edge_score=8.0) == 0.26
+    assert jc.compute_auto_rcas(720, 1280, 1080, 1920, backend="cpu", edge_score=8.0) == 0.0
+
+    # 2. Mixed 160x284 + 240x426 join + standalone upscale via mock_comfy
+    c_small = str(tmp_path / "small_160x284.mp4")
+    c_native = str(tmp_path / "native_240x426.mp4")
+    _make_clip(c_small, "red", frames=6, w=160, h=284, fps=24)
+    _make_clip(c_native, "blue", frames=6, w=240, h=426, fps=24)
+
+    comfy_in = tmp_path / "comfy_in"
+    comfy_in.mkdir()
+    mock_work = tmp_path / "mock_work"
+    mock_work.mkdir()
+
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+
+    proc = subprocess.Popen(
+        [
+            sys.executable, os.path.join(REPO, "mock_comfy.py"), str(port),
+            "--input-dir", str(comfy_in), "--work-dir", str(mock_work),
+        ],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    )
+    try:
+        for _ in range(30):
+            try:
+                urllib.request.urlopen(f"http://127.0.0.1:{port}/object_info/SeedVR2VideoUpscalerOffload", timeout=1)
+                break
+            except Exception:
+                time.sleep(0.1)
+
+        # 2a. join --upscale seedvr2: upscales c_small ONLY, skips c_native
+        out_seed = str(tmp_path / "out_seedvr2.mp4")
+        r1 = _run_cli([
+            "join", "--input", c_small, c_native, "--out", out_seed,
+            "--mode", "cut", "--width", "240", "--height", "426",
+            "--upscale", "seedvr2", "--rcas", "auto",
+            "--comfy-url", f"http://127.0.0.1:{port}",
+            "--comfy-input", str(comfy_in), "--lang", "en", "--log", "-y",
+        ])
+        assert r1.returncode == 0, r1.stderr + r1.stdout
+        assert len(glob.glob(str(mock_work / "mock_seedvr2_*.mp4"))) == 1
+        rep1 = json.load(open(str(tmp_path / "out_seedvr2.report.json"), encoding="utf-8"))
+        assert rep1["clips"][0]["upscale"]["backend"] == "seedvr2"
+        assert rep1["clips"][0]["upscale"]["to"] == [240, 426]
+        assert rep1["clips"][1]["upscale"] is None
+        assert (rep1["output"]["width"], rep1["output"]["height"]) == (240, 426)
+
+        # 2b. Repeat hits upscale cache (no extra mock_seedvr2 output created)
+        out_seed2 = str(tmp_path / "out_seedvr2_cached.mp4")
+        r2 = _run_cli([
+            "join", "--input", c_small, c_native, "--out", out_seed2,
+            "--mode", "cut", "--width", "240", "--height", "426",
+            "--upscale", "seedvr2", "--rcas", "auto",
+            "--comfy-url", f"http://127.0.0.1:{port}",
+            "--comfy-input", str(comfy_in), "--lang", "en", "-y",
+        ])
+        assert r2.returncode == 0, r2.stderr + r2.stdout
+        assert "cache hit (seedvr2 upscale):" in r2.stdout
+        assert len(glob.glob(str(mock_work / "mock_seedvr2_*.mp4"))) == 1
+
+        # 2c. --upscale cpu_rcas & cpu_cas
+        out_rcas = str(tmp_path / "out_rcas.mp4")
+        r3 = _run_cli([
+            "join", "--input", c_small, c_native, "--out", out_rcas,
+            "--mode", "cut", "--width", "240", "--height", "426",
+            "--upscale", "cpu_rcas", "--rcas", "0.25",
+            "--comfy-url", f"http://127.0.0.1:{port}",
+            "--comfy-input", str(comfy_in), "--lang", "en", "-y",
+        ])
+        assert r3.returncode == 0, r3.stderr + r3.stdout
+        assert len(glob.glob(str(mock_work / "mock_rcas_*.mp4"))) == 1
+
+        out_cas = str(tmp_path / "out_cas.mp4")
+        r4 = _run_cli([
+            "join", "--input", c_small, c_native, "--out", out_cas,
+            "--mode", "cut", "--width", "240", "--height", "426",
+            "--upscale", "cpu_cas", "--rcas", "auto", "--lang", "en", "-y",
+        ])
+        assert r4.returncode == 0, r4.stderr + r4.stdout
+        assert (jc.ffprobe(out_cas)["width"], jc.ffprobe(out_cas)["height"]) == (240, 426)
+
+        # 2d. Standalone subcommand: join_clips.py upscale (preserves audio + caches)
+        c_small_drift = str(tmp_path / "small_160x292.mp4")
+        _make_clip(c_small_drift, "green", frames=6, w=160, h=292, fps=24)
+        out_solo = str(tmp_path / "solo_upscaled.mp4")
+        r_solo = _run_cli([
+            "upscale", "--input", c_small_drift, "--out", out_solo,
+            "--width", "240", "--height", "426", "--fit", "stretch",
+            "--comfy-url", f"http://127.0.0.1:{port}",
+            "--comfy-input", str(comfy_in), "--lang", "en", "--log", "-y",
+        ])
+        assert r_solo.returncode == 0, r_solo.stderr + r_solo.stdout
+        solo_info = jc.ffprobe(out_solo)
+        assert (solo_info["width"], solo_info["height"]) == (240, 426)
+        assert solo_info["has_audio"] is True
+        solo_rep = json.load(open(str(tmp_path / "solo_upscaled.report.json"), encoding="utf-8"))
+        assert solo_rep["upscale"] is True
+        assert solo_rep["target"]["upscale"] == "seedvr2"
+        assert solo_rep["target"]["fit"] == "stretch"
+
+        # Repeat standalone upscale hits cache
+        out_solo2 = str(tmp_path / "solo_upscaled_2.mp4")
+        r_solo2 = _run_cli([
+            "upscale", "--input", c_small_drift, "--out", out_solo2,
+            "--width", "240", "--height", "426", "--fit", "stretch",
+            "--comfy-url", f"http://127.0.0.1:{port}",
+            "--comfy-input", str(comfy_in), "--lang", "en", "-y",
+        ])
+        assert r_solo2.returncode == 0, r_solo2.stderr + r_solo2.stdout
+        assert "cache hit (seedvr2 upscale):" in r_solo2.stdout
+    finally:
+        proc.terminate()
+        proc.wait(timeout=5)
+
+
+def test_unified_fit_and_upscale_dialog(tmp_path):
+    """Unified Fit+Upscale dialog shows 8..11 right under 1..7, supports direct 8..11 and combos like 7+11 / 7+seedvr2."""
+    import io, unittest.mock as mock
+    from contextlib import redirect_stdout
+
+    # 1. Even when all clips >= target (1080x1964 + 1080x1920 -> 1080x1920), 8..11 appear in the dialog; picking 9 sets fit=stretch + upscale=cpu_cas
+    infos_1080 = [
+        {"width": 1080, "height": 1964, "fps": 24.0},
+        {"width": 1080, "height": 1920, "fps": 24.0},
+    ]
+    a1 = argparse.Namespace(
+        width=None, height=None, fps=None, fps_pick="first",
+        fit="pad", crop_anchor="center", upscale="cpu", outpaint_workflow=None,
+        upscale_workflow=None, interp="dup", fps_workflow=None, mode="auto",
+        interactive=False, overwrite=False,
+        _fps_pick_explicit=False, _fit_explicit=False,
+        _crop_anchor_explicit=False, _interp_explicit=False, _upscale_explicit=False,
+    )
+    ans1 = iter(["2", "9"])  # 1080x1920 + 9) cpu_cas (keeps default fit=stretch)
+    buf1 = io.StringIO()
+    with redirect_stdout(buf1), mock.patch("builtins.input", side_effect=lambda _="": next(ans1)):
+        w, h, _ = jc.prompt_target_format(infos_1080, a1, REPO, lang="en")
+    out1 = buf1.getvalue()
+    assert (w, h) == (1080, 1920)
+    assert "8) cpu" in out1 and "9) cpu_cas" in out1 and "10) cpu_rcas" in out1 and "11) seedvr2" in out1
+    assert a1.fit == "stretch"
+    assert a1.upscale == "cpu_cas"
+
+    # 2. With smaller clips (720x1310 + 1080x1920 -> 1080x1920), combo "7+11" sets BOTH stretch + seedvr2 in 1 input (no second prompt)
+    infos_720_1080 = [
+        {"width": 720, "height": 1310, "fps": 24.0},
+        {"width": 1080, "height": 1920, "fps": 24.0},
+    ]
+    a2 = argparse.Namespace(
+        width=None, height=None, fps=None, fps_pick="first",
+        fit="pad", crop_anchor="center", upscale="cpu", outpaint_workflow=None,
+        upscale_workflow=None, interp="dup", fps_workflow=None, mode="auto",
+        interactive=False, overwrite=False,
+        _fps_pick_explicit=False, _fit_explicit=False,
+        _crop_anchor_explicit=False, _interp_explicit=False, _upscale_explicit=False,
+    )
+    ans2 = iter(["2", "7+11"])  # only 2 answers needed: target resolution + combo
+    with mock.patch("builtins.input", side_effect=lambda _="": next(ans2)):
+        w2, h2, _ = jc.prompt_target_format(infos_720_1080, a2, REPO, lang="en")
+    assert (w2, h2) == (1080, 1920)
+    assert a2.fit == "stretch"
+    assert a2.upscale == "seedvr2"
+    assert a2.upscale_workflow and a2.upscale_workflow.endswith("seedvr2_upscale_offload_api.json")
+
+    # 3. End-to-end resize sharpen with cpu_cas on resized clip (240x436 + 240x426 -> 240x426) skips matching clip
+    c_tall = str(tmp_path / "tall_240x436.mp4")
+    c_ok = str(tmp_path / "ok_240x426.mp4")
+    _make_clip(c_tall, "red", frames=6, w=240, h=436, fps=24)
+    _make_clip(c_ok, "blue", frames=6, w=240, h=426, fps=24)
+    out_cas_resize = str(tmp_path / "out_cas_resize.mp4")
+    r_cas = _run_cli([
+        "join", "--input", c_tall, c_ok, "--out", out_cas_resize,
+        "--mode", "cut", "--width", "240", "--height", "426",
+        "--fit", "stretch", "--upscale", "cpu_cas", "--log", "--lang", "en", "-y",
+    ])
+    assert r_cas.returncode == 0, r_cas.stderr + r_cas.stdout
+    rep_cas = json.load(open(str(tmp_path / "out_cas_resize.report.json"), encoding="utf-8"))
+    assert rep_cas["clips"][0]["upscale"]["backend"] == "cpu_cas"
+    assert rep_cas["clips"][1]["upscale"] is None

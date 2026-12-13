@@ -73,6 +73,41 @@ def emulate_outpaint(src, in_w, in_h, w_scale, h_scale, out_path):
     return out_path
 
 
+def emulate_upscale(src, resolution, max_resolution, out_path):
+    """Эмулирует SeedVR2VideoUpscalerOffload: масштабирует до resolution (ограничено max_resolution), сохраняя кадры и FPS."""
+    out = subprocess.run(
+        ["ffprobe", "-v", "error", "-select_streams", "v:0",
+         "-show_entries", "stream=width,height", "-of", "csv=s=x:p=0", src],
+        stdout=subprocess.PIPE, check=True,
+    ).stdout.decode().strip()
+    sw, sh = [int(v) for v in out.split("x")[:2]]
+    min_dim = min(sw, sh)
+    max_dim = max(sw, sh)
+    scale = float(resolution) / float(max(1, min_dim))
+    if max_resolution and max_resolution > 0 and max_dim * scale > max_resolution:
+        scale = float(max_resolution) / float(max(1, max_dim))
+    tw = max(16, int(round(sw * scale / 2.0)) * 2)
+    th = max(16, int(round(sh * scale / 2.0)) * 2)
+    vf = "scale=%d:%d:flags=lanczos,setsar=1" % (tw, th)
+    cmd = [
+        "ffmpeg", "-y", "-v", "error", "-i", src, "-vf", vf,
+        "-c:v", "libx264", "-crf", "16", "-preset", "veryfast", "-pix_fmt", "yuv420p", out_path,
+    ]
+    subprocess.run(cmd, check=True)
+    return out_path
+
+
+def emulate_rcas(src, strength, out_path):
+    """Эмулирует ImageSharpenChunked: сохраняет размер, FPS и число кадров."""
+    cmd = [
+        "ffmpeg", "-y", "-v", "error", "-i", src,
+        "-vf", "cas=strength=%.3f" % min(1.0, max(0.0, float(strength))),
+        "-c:v", "libx264", "-crf", "16", "-preset", "veryfast", "-pix_fmt", "yuv420p", out_path,
+    ]
+    subprocess.run(cmd, check=True)
+    return out_path
+
+
 def emulate_rife(src, multiplier, out_path):
     """n кадров -> (n-1)*M+1 кадров на частоте M*fps."""
     n = count_frames(src)
@@ -150,6 +185,8 @@ class H(BaseHTTPRequestHandler):
         video = None
         multiplier = 2
         outpaint_spec = None
+        seedvr2_spec = None
+        rcas_spec = None
         audio_wired = set()
         for _nid, spec in prompt.items():
             for val in (spec.get("inputs") or {}).values():
@@ -182,6 +219,13 @@ class H(BaseHTTPRequestHandler):
                     float(ins.get("width_scale", 1.0)),
                     float(ins.get("height_scale", 1.0)),
                 )
+            elif ct in ("SeedVR2VideoUpscaler", "SeedVR2VideoUpscalerOffload"):
+                seedvr2_spec = (
+                    int(ins.get("resolution", 1080)),
+                    int(ins.get("max_resolution", 1920)),
+                )
+            elif ct == "ImageSharpenChunked":
+                rcas_spec = float(ins.get("strength", 0.25))
 
         # Настоящий VHS падает на ролике без звуковой дорожки только если слот audio подключён:
         # "Output file does not contain any stream". Повторяем это поведение.
@@ -257,6 +301,18 @@ class H(BaseHTTPRequestHandler):
                     work = os.path.join(ARGS.work_dir, "mock_outpaint_%s.mp4" % os.path.splitext(str(video))[0])
                     os.makedirs(ARGS.work_dir, exist_ok=True)
                     emulate_outpaint(src, *outpaint_spec, work)
+                    out_file = work
+                elif seedvr2_spec and video:
+                    src = os.path.join(ARGS.input_dir, str(video))
+                    work = os.path.join(ARGS.work_dir, "mock_seedvr2_%s.mp4" % os.path.splitext(str(video))[0])
+                    os.makedirs(ARGS.work_dir, exist_ok=True)
+                    emulate_upscale(src, *seedvr2_spec, work)
+                    out_file = work
+                elif rcas_spec is not None and video:
+                    src = os.path.join(ARGS.input_dir, str(video))
+                    work = os.path.join(ARGS.work_dir, "mock_rcas_%s.mp4" % os.path.splitext(str(video))[0])
+                    os.makedirs(ARGS.work_dir, exist_ok=True)
+                    emulate_rcas(src, rcas_spec, work)
                     out_file = work
                 elif video and (str(video).startswith("rife_chunk_") or str(video).startswith("film_chunk_") or str(video).startswith("vfi_chunk_")):
                     src = os.path.join(ARGS.input_dir, str(video))
@@ -433,6 +489,67 @@ class H(BaseHTTPRequestHandler):
                     "name": "FILM VFI",
                     "display_name": "FILM VFI",
                 }
+            if node in (None, "SeedVR2LoadDiTModel") and not getattr(ARGS, "no_seedvr2_node", False):
+                oi["SeedVR2LoadDiTModel"] = {
+                    "input": {"required": {"model": [["seedvr2_ema_3b_fp8_e4m3fn.safetensors"], {}]}, "optional": {}},
+                    "output": ["SEEDVR2_DIT"], "output_name": ["SEEDVR2_DIT"],
+                    "output_is_list": [False],
+                    "name": "SeedVR2LoadDiTModel",
+                    "display_name": "SeedVR2 Load DiT Model",
+                }
+            if node in (None, "SeedVR2LoadVAEModel") and not getattr(ARGS, "no_seedvr2_node", False):
+                oi["SeedVR2LoadVAEModel"] = {
+                    "input": {"required": {"model": [["ema_vae_fp16.safetensors"], {}]}, "optional": {}},
+                    "output": ["SEEDVR2_VAE"], "output_name": ["SEEDVR2_VAE"],
+                    "output_is_list": [False],
+                    "name": "SeedVR2LoadVAEModel",
+                    "display_name": "SeedVR2 Load VAE Model",
+                }
+            if (
+                node in (None, "SeedVR2VideoUpscalerOffload")
+                and not getattr(ARGS, "no_seedvr2_node", False)
+                and not getattr(ARGS, "no_offload_node", False)
+            ):
+                oi["SeedVR2VideoUpscalerOffload"] = {
+                    "input": {"required": {
+                        "image": [["IMAGE"], {}],
+                        "dit": [["SEEDVR2_DIT"], {}],
+                        "vae": [["SEEDVR2_VAE"], {}],
+                        "seed": [["INT", {"default": 42}], {}],
+                        "resolution": [["INT", {"default": 1080}], {}],
+                        "max_resolution": [["INT", {"default": 1920}], {}],
+                        "batch_size": [["INT", {"default": 5}], {}],
+                        "uniform_batch_size": [["BOOLEAN", {"default": True}], {}],
+                        "color_correction": [[["lab", "wavelet", "none"]], {"default": "lab"}],
+                    }, "optional": {
+                        "chunk_size": [["INT", {"default": 25}], {}],
+                        "chunk_overlap": [["INT", {"default": 3}], {}],
+                        "sharpen_strength": [["FLOAT", {"default": 0.20}], {}],
+                        "sharpen_batch": [["INT", {"default": 8}], {}],
+                        "keep_ram_uint8": [["BOOLEAN", {"default": True}], {}],
+                    }},
+                    "output": ["IMAGE"], "output_name": ["IMAGE"],
+                    "output_is_list": [False],
+                    "name": "SeedVR2VideoUpscalerOffload",
+                    "display_name": "SeedVR2 Video Upscaler (offload / chunked)",
+                }
+            if (
+                node in (None, "ImageSharpenChunked")
+                and not getattr(ARGS, "no_rcas_node", False)
+                and not getattr(ARGS, "no_offload_node", False)
+            ):
+                oi["ImageSharpenChunked"] = {
+                    "input": {"required": {
+                        "image": [["IMAGE"], {}],
+                        "strength": [["FLOAT", {"default": 0.25}], {}],
+                    }, "optional": {
+                        "chunk_size": [["INT", {"default": 8}], {}],
+                    }},
+                    "output": ["IMAGE"], "output_name": ["IMAGE"],
+                    "output_is_list": [False],
+                    "name": "ImageSharpenChunked",
+                    "display_name": "Image Sharpen RCAS (chunked)",
+                }
             self._json(oi)
         elif u.path.startswith("/view"):
             q = parse_qs(u.query)
@@ -473,6 +590,8 @@ if __name__ == "__main__":
     ap.add_argument("--batch-chunks", type=int, default=1)
     ap.add_argument("--fail-batch", type=int, default=None)
     ap.add_argument("--no-offload-node", action="store_true")
+    ap.add_argument("--no-seedvr2-node", action="store_true")
+    ap.add_argument("--no-rcas-node", action="store_true")
     a = ap.parse_args()
     ARGS = a
     ARGS.work_dir = a.work_dir or os.path.join(a.input_dir, "_mock_out")
