@@ -28,7 +28,7 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs, unquote
 
-STATE = {"prompts": [], "results": {}, "batch_pending": set(), "history_prompts": {}, "errors": {}, "running": [], "lock": threading.Lock()}
+STATE = {"prompts": [], "results": {}, "batch_pending": set(), "history_prompts": {}, "errors": {}, "running": [], "interrupts": 0, "queue_deletes": [], "interrupted_pids": set(), "lock": threading.Lock()}
 ARGS = None
 
 
@@ -166,6 +166,45 @@ class H(BaseHTTPRequestHandler):
         if u.path.startswith("/upload/"):
             self._handle_upload(raw, self.headers.get("Content-Type", ""))
             return
+        if u.path.startswith("/interrupt"):
+            try:
+                info = json.loads(raw or b"{}")
+            except Exception:
+                info = {}
+            target_pid = info.get("prompt_id") if isinstance(info, dict) else None
+            with STATE["lock"]:
+                STATE["interrupts"] += 1
+                if target_pid:
+                    STATE["interrupted_pids"].add(str(target_pid))
+                    STATE["running"] = [x for x in STATE["running"] if x[1] != str(target_pid)]
+                else:
+                    for x in STATE["running"]:
+                        STATE["interrupted_pids"].add(str(x[1]))
+                    STATE["running"] = []
+            self.send_response(200)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        if u.path.startswith("/queue"):
+            try:
+                info = json.loads(raw or b"{}")
+            except Exception:
+                info = {}
+            with STATE["lock"]:
+                if isinstance(info, dict):
+                    dels = info.get("delete")
+                    if isinstance(dels, list):
+                        for p in dels:
+                            sp = str(p)
+                            STATE["queue_deletes"].append(sp)
+                            STATE["interrupted_pids"].add(sp)
+                        STATE["running"] = [x for x in STATE["running"] if x[1] not in set(str(d) for d in dels)]
+                    if info.get("clear"):
+                        STATE["running"] = []
+            self.send_response(200)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
         data = json.loads(raw or b"{}")
         prompt = data.get("prompt", {})
         client_id = data.get("client_id")
@@ -244,7 +283,12 @@ class H(BaseHTTPRequestHandler):
         def _run_job():
             for b_idx, cur_pid in enumerate(batch_pids, 1):
                 if ARGS.delay > 0:
-                    time.sleep(ARGS.delay)
+                    end_t = time.time() + ARGS.delay
+                    while time.time() < end_t:
+                        with STATE["lock"]:
+                            if cur_pid in STATE["interrupted_pids"]:
+                                return
+                        time.sleep(min(0.05, max(0.0, end_t - time.time())))
                 fail_this = bool(
                     ARGS.fail_node
                     and (ARGS.fail_batch is None or ARGS.fail_batch == b_idx)
@@ -335,6 +379,16 @@ class H(BaseHTTPRequestHandler):
 
     def do_GET(self):
         u = urlparse(self.path)
+        if u.path.startswith("/mock_stats"):
+            with STATE["lock"]:
+                self._json({
+                    "prompts": len(STATE["prompts"]),
+                    "interrupts": STATE["interrupts"],
+                    "queue_deletes": list(STATE["queue_deletes"]),
+                    "interrupted_pids": sorted(STATE["interrupted_pids"]),
+                    "running": len(STATE["running"]),
+                })
+            return
         if u.path.startswith("/system_stats"):
             self._json({
                 "system": {"comfyui_version": "mock"},

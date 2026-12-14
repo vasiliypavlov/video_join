@@ -87,6 +87,7 @@ import math
 import os
 import re
 import shutil
+import signal
 import socket
 import ssl
 import struct
@@ -1211,6 +1212,76 @@ def comfy_get_bytes(url, path, timeout=120):
         return resp.read()
 
 
+_ACTIVE_COMFY_LOCK = threading.Lock()
+_ACTIVE_COMFY_JOB = {"url": None, "pids": []}
+
+
+def _set_active_comfy_job(comfy_url, pids=None):
+    with _ACTIVE_COMFY_LOCK:
+        if not comfy_url:
+            _ACTIVE_COMFY_JOB["url"] = None
+            _ACTIVE_COMFY_JOB["pids"] = []
+            return
+        _ACTIVE_COMFY_JOB["url"] = str(comfy_url).rstrip("/")
+        clean = []
+        for p in (pids or []):
+            if p and str(p) not in clean:
+                clean.append(str(p))
+        _ACTIVE_COMFY_JOB["pids"] = clean
+
+
+def _get_active_comfy_job():
+    with _ACTIVE_COMFY_LOCK:
+        return _ACTIVE_COMFY_JOB["url"], list(_ACTIVE_COMFY_JOB["pids"])
+
+
+def comfy_post_ok(url, path, payload=None, timeout=2.5):
+    """POST JSON в ComfyUI; корректно переносит пустой ответ HTTP 200 (как /interrupt и /queue)."""
+    data = b"" if payload is None else json.dumps(payload).encode("utf-8")
+    headers = {"Content-Type": "application/json"} if payload is not None else {}
+    req = urllib.request.Request(
+        url.rstrip("/") + path,
+        data=data,
+        headers=headers,
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return resp.read()
+
+
+def comfy_cancel_job(comfy_url=None, pids=None, timeout=2.5, announce=False):
+    """Досрочно останавливает активную/очередную задачу на сервере ComfyUI (/queue delete + /interrupt)."""
+    cur_url, cur_pids = _get_active_comfy_job()
+    url = str(comfy_url).rstrip("/") if comfy_url else cur_url
+    if not url:
+        return False
+    pid_list = []
+    for p in (pids if pids is not None else cur_pids):
+        if p and str(p) not in pid_list:
+            pid_list.append(str(p))
+
+    if announce:
+        print(_msg(
+            "\n  Interrupted (Ctrl+C): cancelling ComfyUI job...",
+            "\n  Прервано (Ctrl+C): останавливаю задачу на сервере ComfyUI...",
+        ), flush=True)
+
+    sent = False
+    if pid_list:
+        try:
+            comfy_post_ok(url, "/queue", {"delete": pid_list}, timeout=timeout)
+            sent = True
+        except Exception:
+            pass
+    try:
+        comfy_post_ok(url, "/interrupt", {}, timeout=timeout)
+        sent = True
+    except Exception:
+        pass
+    _set_active_comfy_job(None)
+    return sent
+
+
 def comfy_upload_file(url, local_path, remote_name=None, timeout=120):
     """Загружает файл в ComfyUI через HTTP POST /upload/image (если --comfy-input не задан)."""
     fname = remote_name or os.path.basename(local_path)
@@ -1822,6 +1893,8 @@ def comfy_submit_and_wait(prompt, comfy_url, timeout=3600, label="comfy",
     tracker = _ComfyWsTracker(comfy_url, client_id, order_map, batch_mode=is_batch)
     tracker.connect(timeout=1.5)
 
+    active_pid = None
+    _set_active_comfy_job(comfy_url, [])
     try:
         try:
             res = comfy_post_json(comfy_url, "/prompt", {"prompt": prompt, "client_id": client_id})
@@ -1852,6 +1925,7 @@ def comfy_submit_and_wait(prompt, comfy_url, timeout=3600, label="comfy",
             )
 
         active_pid = str(pid)
+        _set_active_comfy_job(comfy_url, [active_pid])
         done_pids = set()
         batch_num = 1
         awaiting_next_batch = False
@@ -1978,6 +2052,7 @@ def comfy_submit_and_wait(prompt, comfy_url, timeout=3600, label="comfy",
                 next_pid = _find_next_batch_pid(comfy_url, client_id, ref_videos, done_pids, tracker)
                 if next_pid:
                     active_pid = next_pid
+                    _set_active_comfy_job(comfy_url, [active_pid])
                     batch_num += 1
                     awaiting_next_batch = False
                     batch_handoff_streak = 0
@@ -2027,6 +2102,7 @@ def comfy_submit_and_wait(prompt, comfy_url, timeout=3600, label="comfy",
                     next_pid = _find_next_batch_pid(comfy_url, client_id, ref_videos, done_pids, tracker)
                     if next_pid:
                         active_pid = next_pid
+                        _set_active_comfy_job(comfy_url, [active_pid])
                         batch_num += 1
                         batch_handoff_streak = 0
                         absent_streak = 0
@@ -2164,7 +2240,12 @@ def comfy_submit_and_wait(prompt, comfy_url, timeout=3600, label="comfy",
             stage=st_lbl,
             step_info=step_desc,
         )
+    except KeyboardInterrupt:
+        pids_to_cancel = [active_pid] if active_pid else None
+        comfy_cancel_job(comfy_url, pids_to_cancel, announce=True)
+        raise
     finally:
+        _set_active_comfy_job(None)
         tracker.stop()
 
 
@@ -7141,28 +7222,34 @@ def upscale(args):
             "апскейл %s: %dx%d -> %dx%d | режим=%s | rcas=%.2f | вписывание=%s",
         ) % (info["name"], src_w, src_h, width, height, upscale_mode, rcas_val, eff_fit))
 
+        up_fps = src_fps
         up_vid, up_w, up_h = run_upscale_clip(
             args.comfy_url, upscale_mode, wf_upscale, args.comfy_input,
-            info["path"], width, height, src_w, src_h, fps, tmp,
+            info["path"], width, height, src_w, src_h, up_fps, tmp,
             fit=eff_fit, crop_anchor=crop_anchor, rcas_strength=rcas_val,
             src_range=src_range, keep_temp=getattr(args, "keep_temp", False),
             cache_dir=cache_dir,
         )
 
         norm_vid = up_vid
-        if (up_w, up_h) != (width, height):
-            if eff_fit == "outpaint":
+        need_fps_conv = abs(fps - up_fps) > 0.01
+        if (up_w, up_h) != (width, height) or need_fps_conv:
+            if eff_fit == "outpaint" and (up_w, up_h) != (width, height):
                 wf_op = getattr(args, "outpaint_workflow", None) or os.path.join(here, "propainter_outpaint_offload_api.json")
                 if not os.path.exists(wf_op):
                     wf_op = os.path.join(here, "fit_outpaint_api.json")
                 norm_vid = run_propainter_outpaint(
                     args.comfy_url, wf_op, args.comfy_input, up_vid,
-                    width, height, up_w, up_h, fps, tmp,
+                    width, height, up_w, up_h, up_fps, tmp,
                     keep_temp=getattr(args, "keep_temp", False), cache_dir=cache_dir,
                 )
+                if need_fps_conv:
+                    norm_fps = os.path.join(tmp, "upscale_fps.mp4")
+                    normalize_clip(norm_vid, norm_fps, width, height, fps, "pad", src_fps=up_fps, crop_anchor=crop_anchor)
+                    norm_vid = norm_fps
             else:
                 norm_vid = os.path.join(tmp, "upscale_fit.mp4")
-                normalize_clip(up_vid, norm_vid, width, height, fps, eff_fit, crop_anchor=crop_anchor)
+                normalize_clip(up_vid, norm_vid, width, height, fps, eff_fit, src_fps=up_fps, crop_anchor=crop_anchor)
 
         na = os.path.join(tmp, "upscale_aud.wav")
         if src_range:
@@ -7967,10 +8054,31 @@ def main(argv=None):
                 "workflow not found: %s" % args.fps_workflow,
                 "не найден воркфлоу: %s" % args.fps_workflow,
             ))
+    prev_sigterm = None
+    if threading.current_thread() is threading.main_thread() and hasattr(signal, "SIGTERM"):
+        def _sigterm_abort(_signum, _frame):
+            raise KeyboardInterrupt()
+        try:
+            prev_sigterm = signal.signal(signal.SIGTERM, _sigterm_abort)
+        except Exception:
+            prev_sigterm = None
     try:
         args.func(args)
+    except KeyboardInterrupt:
+        comfy_cancel_job(announce=True)
+        print(_msg(
+            "\nAborted by user (Ctrl+C).",
+            "\nПрервано пользователем (Ctrl+C).",
+        ), file=sys.stderr, flush=True)
+        return 130
     except ComfyUIError as exc:
         raise SystemExit(str(exc))
+    finally:
+        if prev_sigterm is not None:
+            try:
+                signal.signal(signal.SIGTERM, prev_sigterm)
+            except Exception:
+                pass
     return 0
 
 

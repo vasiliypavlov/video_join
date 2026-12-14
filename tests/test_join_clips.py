@@ -3384,3 +3384,157 @@ def test_single_clip_interactive_dialog(tmp_path):
         assert a_sm._single_smooth is True
         assert a_sm.seam_mode == exp_seam_mode
         assert a_sm.seam_vfi == exp_vfi
+
+
+def test_single_clip_upscale_before_fps_order(tmp_path):
+    """Verify single-clip SeedVR2 upscale runs BEFORE FPS upscaling (24fps upscale -> 48fps interpolate)."""
+    import glob
+    import socket
+    import time
+    import urllib.request
+
+    c_solo = str(tmp_path / "solo.mp4")
+    _make_clip(c_solo, "green", frames=16, w=160, h=284, fps=24)
+
+    comfy_in = tmp_path / "comfy_in"
+    comfy_in.mkdir()
+    mock_work = tmp_path / "mock_work"
+    mock_work.mkdir()
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+
+    proc = subprocess.Popen(
+        [
+            sys.executable, os.path.join(REPO, "mock_comfy.py"), str(port),
+            "--input-dir", str(comfy_in), "--work-dir", str(mock_work),
+        ],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    )
+    try:
+        for _ in range(30):
+            try:
+                urllib.request.urlopen(f"http://127.0.0.1:{port}/object_info/SeedVR2VideoUpscalerOffload", timeout=1)
+                break
+            except Exception:
+                time.sleep(0.1)
+
+        out_path = str(tmp_path / "out_up_then_fps.mp4")
+        r = _run_cli([
+            "--input", c_solo, "--out", out_path,
+            "--width", "240", "--height", "426", "--upscale", "seedvr2", "--fit", "stretch",
+            "--fps", "48", "--interp", "rife",
+            "--comfy-url", f"http://127.0.0.1:{port}",
+            "--comfy-input", str(comfy_in), "--lang", "en", "-y",
+        ])
+        assert r.returncode == 0, r.stderr + r.stdout
+
+        up_files = glob.glob(str(mock_work / "mock_seedvr2_*.mp4"))
+        assert len(up_files) == 1
+        # Upscale input must still have the original frame count @ 24fps (NOT pre-interpolated to 2x frames!)
+        assert jc.count_frames(up_files[0]) == jc.count_frames(c_solo)
+        up_info = jc.ffprobe(up_files[0])
+        assert abs(up_info["fps"] - 24.0) < 0.2
+        assert (up_info["width"], up_info["height"]) == (240, 426)
+
+        # RIFE chunk must be upscaled 240x426 frames (after SeedVR2)
+        rife_files = glob.glob(str(mock_work / "mock_rife_chunk_*.mp4"))
+        assert len(rife_files) >= 1
+        rife_info = jc.ffprobe(rife_files[0])
+        assert (rife_info["width"], rife_info["height"]) == (240, 426)
+
+        out_info = jc.ffprobe(out_path)
+        assert (out_info["width"], out_info["height"]) == (240, 426)
+        assert abs(out_info["fps"] - 48.0) < 0.2
+    finally:
+        proc.terminate()
+        proc.wait(timeout=5)
+
+
+def test_comfy_cancel_on_ctrl_c(tmp_path):
+    """Verify Ctrl+C (SIGINT) sends /queue delete + /interrupt to ComfyUI and exits cleanly."""
+    import signal
+    import socket
+    import time
+    import urllib.request
+
+    c_solo = str(tmp_path / "solo.mp4")
+    _make_clip(c_solo, "blue", frames=12, w=160, h=284, fps=24)
+
+    comfy_in = tmp_path / "comfy_in"
+    comfy_in.mkdir()
+    mock_work = tmp_path / "mock_work"
+    mock_work.mkdir()
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+
+    mock_proc = subprocess.Popen(
+        [
+            sys.executable, os.path.join(REPO, "mock_comfy.py"), str(port),
+            "--input-dir", str(comfy_in), "--work-dir", str(mock_work),
+            "--delay", "6.0",
+        ],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    )
+    cli_proc = None
+    try:
+        for _ in range(30):
+            try:
+                urllib.request.urlopen(f"http://127.0.0.1:{port}/object_info/SeedVR2VideoUpscalerOffload", timeout=1)
+                break
+            except Exception:
+                time.sleep(0.1)
+
+        out_path = str(tmp_path / "aborted.mp4")
+        cli_proc = subprocess.Popen(
+            [
+                sys.executable, os.path.join(REPO, "join_clips.py"),
+                "upscale", "--input", c_solo, "--out", out_path,
+                "--width", "240", "--height", "426", "--fit", "stretch",
+                "--comfy-url", f"http://127.0.0.1:{port}",
+                "--comfy-input", str(comfy_in), "--lang", "en", "-y",
+            ],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+
+        # Wait until mock ComfyUI actually receives and starts running the prompt
+        started = False
+        for _ in range(80):
+            if cli_proc.poll() is not None:
+                break
+            try:
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/mock_stats", timeout=1) as resp:
+                    st = json.loads(resp.read().decode("utf-8"))
+                if st.get("prompts", 0) >= 1 and st.get("running", 0) >= 1:
+                    started = True
+                    break
+            except Exception:
+                pass
+            time.sleep(0.1)
+
+        assert started, "mock ComfyUI did not receive active prompt in time"
+
+        t0 = time.time()
+        cli_proc.send_signal(signal.SIGINT)
+        stdout_txt, stderr_txt = cli_proc.communicate(timeout=5)
+        elapsed = time.time() - t0
+
+        assert elapsed < 3.0, f"Ctrl+C exit took too long: {elapsed:.2f}s"
+        assert cli_proc.returncode == 130
+        assert "Traceback" not in stdout_txt
+        assert "Traceback" not in stderr_txt
+        assert "cancelling ComfyUI job" in stdout_txt
+
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/mock_stats", timeout=2) as resp:
+            stats = json.loads(resp.read().decode("utf-8"))
+        assert stats["interrupts"] >= 1
+        assert len(stats["queue_deletes"]) >= 1
+        assert stats["running"] == 0
+        assert not os.path.exists(out_path)
+    finally:
+        if cli_proc is not None and cli_proc.poll() is None:
+            cli_proc.kill()
+            cli_proc.wait(timeout=3)
+        mock_proc.terminate()
+        mock_proc.wait(timeout=5)
