@@ -114,6 +114,8 @@ DEFAULT_EXACT_OVERLAP_S = 0.040
 MAX_AUDIO_OVERLAP_S = 0.30
 MORPH_MICRO_AUDIO_MAX_S = 0.22
 MORPH_AMBIENT_TAIL_MAX_S = 0.15
+AUDIO_CURVES = ("qsin", "tri", "hsin", "exp", "log")
+AUDIO_MODES = ("auto", "crossfade", "dip", "cut")
 
 # Какой API-воркфлоу соответствует паре (режим зоны, интерполятор)
 SEAM_WORKFLOWS = {
@@ -213,6 +215,105 @@ def ensure_parent_dir(path):
         os.makedirs(parent, exist_ok=True)
 
 
+
+
+def _dir_writable(d):
+    if not d or not os.path.isdir(d):
+        return False
+    probe = None
+    try:
+        fd, probe = tempfile.mkstemp(prefix=".wj_perm_", dir=d)
+        os.close(fd)
+        return True
+    except Exception:
+        return False
+    finally:
+        if probe and os.path.exists(probe):
+            try:
+                os.remove(probe)
+            except Exception:
+                pass
+
+
+def _pick_auto_output_base_dir(paths, input_dir=None):
+    cands = []
+    if paths:
+        abs_dirs = [os.path.dirname(os.path.abspath(p)) for p in paths]
+        if len(set(abs_dirs)) == 1:
+            cands.append(abs_dirs[0])
+        elif abs_dirs:
+            try:
+                cands.append(os.path.commonpath(abs_dirs))
+            except Exception:
+                cands.append(abs_dirs[0])
+            cands.append(abs_dirs[0])
+    if input_dir:
+        cands.append(os.path.abspath(input_dir))
+    cands.append(os.getcwd())
+    seen = set()
+    for c in cands:
+        if not c or c in seen:
+            continue
+        seen.add(c)
+        if _dir_writable(c):
+            return c
+    return os.getcwd()
+
+
+def allocate_auto_output_dir(paths, input_dir=None, prefix="join_video_"):
+    """Создаёт уникальную папку join_video_<N> в папке с входными роликами (или в cwd, если нет прав на запись)."""
+    base = _pick_auto_output_base_dir(paths, input_dir=input_dir)
+    n = 1
+    while True:
+        cand = os.path.join(base, "%s%d" % (prefix, n))
+        if not os.path.exists(cand):
+            os.makedirs(cand, exist_ok=True)
+            return os.path.abspath(cand)
+        n += 1
+
+
+def resolve_batch_output_dir(paths, args):
+    """Определяет выходную папку для пакетной обработки (--out-dir или авто join_video_<N>)."""
+    out_dir = getattr(args, "out_dir", None)
+    if out_dir:
+        os.makedirs(out_dir, exist_ok=True)
+        return os.path.abspath(out_dir)
+    out_arg = getattr(args, "out", None)
+    if out_arg:
+        ext = os.path.splitext(out_arg)[1].lower()
+        if ext in VIDEO_EXT:
+            raise SystemExit(_msg(
+                "For multiple clips (%d), specify --out-dir instead of a single file --out %s"
+                % (len(paths), out_arg),
+                "Для пакетной обработки (%d файлов) используйте --out-dir вместо одиночного --out %s"
+                % (len(paths), out_arg),
+            ))
+        os.makedirs(out_arg, exist_ok=True)
+        return os.path.abspath(out_arg)
+    chosen = allocate_auto_output_dir(paths, input_dir=getattr(args, "input_dir", None))
+    print(_msg(
+        "Output directory: %s" % chosen,
+        "Папка вывода: %s" % chosen,
+    ))
+    return chosen
+
+
+def resolve_single_output_path(paths, args, default_name="output.mp4"):
+    """Определяет выходной файл для 1 ролика / join: --out, --out-dir/<name> или join_video_<N>/<name>."""
+    out_arg = getattr(args, "out", None)
+    if out_arg:
+        return os.path.abspath(out_arg)
+    out_dir = getattr(args, "out_dir", None)
+    if out_dir:
+        os.makedirs(out_dir, exist_ok=True)
+        return os.path.abspath(os.path.join(out_dir, default_name))
+    chosen_dir = allocate_auto_output_dir(paths, input_dir=getattr(args, "input_dir", None))
+    out_path = os.path.join(chosen_dir, default_name)
+    print(_msg(
+        "Output directory: %s" % chosen_dir,
+        "Папка вывода: %s" % chosen_dir,
+    ))
+    return out_path
 def resolve_cache_dir(args):
     """Локальный каталог кэша для стыков и FPS-интерполяции (None, если --no-cache)."""
     if getattr(args, "no_cache", False):
@@ -726,7 +827,7 @@ def collect_clips(input_dir, files=None, pattern=None):
         paths = []
         for name in os.listdir(input_dir):
             full = os.path.join(input_dir, name)
-            if not os.path.isfile(full):
+            if name.startswith("join_video_") or not os.path.isfile(full):
                 continue
             if os.path.splitext(name)[1].lower() not in VIDEO_EXT:
                 continue
@@ -969,6 +1070,25 @@ def detect_morph_audio_mode(aud_a, a_end, aud_b, b_start, dur, avail_a, avail_b)
     return "stretch"
 
 
+def _dip_zone_audio_midpoint(zone_audio, out_wav, dur, fade_d, curve="qsin"):
+    """Провальный фейд в середине аудио-зоны стыка: вход=1.0 -> спад к 0 в середине -> подъём к 1.0 на выходе."""
+    half = max(dur / 2.0, 0.002)
+    d = min(max(float(fade_d), 0.002), half * 0.98)
+    c = curve if curve in AUDIO_CURVES else "qsin"
+    fc = (
+        "[0:a]asplit=2[a1][a2];"
+        "[a1]atrim=start=0:end=%.6f,asetpts=PTS-STARTPTS,"
+        "afade=t=out:st=%.6f:d=%.6f:curve=%s[o1];"
+        "[a2]atrim=start=%.6f:end=%.6f,asetpts=PTS-STARTPTS,"
+        "afade=t=in:st=0:d=%.6f:curve=%s[o2];"
+        "[o1][o2]concat=n=2:v=0:a=1[aout]"
+    ) % (half, max(half - d, 0.0), d, c, half, max(dur, half + 0.001), d, c)
+    run(["ffmpeg", "-y", "-v", "error", "-i", zone_audio,
+         "-filter_complex", fc, "-map", "[aout]",
+         "-ar", str(AUDIO_RATE), "-ac", "2", "-c:a", "pcm_s16le", out_wav])
+    return out_wav
+
+
 def build_morph_bridge_audio(auds, base, seam, zone, fps, out, tail_cap=None, warm_lowpass=False):
     """Audio Crossfade для вставляемого морф-моста (без тишины и без щелчков).
 
@@ -1074,20 +1194,152 @@ def build_morph_stretch_audio(aud_a, seg_a_end, aud_b, seg_b_start, win_a, win_b
     return out
 
 
-def build_exact_overlap_audio(aud_a, a_end, aud_b, b_start, ov, out):
+def build_exact_overlap_audio(aud_a, a_end, aud_b, b_start, ov, out, curve="tri"):
     """Честный audio crossfade (30-40 мс) на exact-стыке за счёт звука отброшенного дубля B.
 
-    Хвост A [a_end - ov .. a_end] перекрёстно сводится (tri) с отброшенным дублем
+    Хвост A [a_end - ov .. a_end] перекрёстно сводится с отброшенным дублем
     головы B [b_start - ov .. b_start]. Итоговая длина строго равна ov, рассинхрона нет.
     """
+    c = curve if curve in AUDIO_CURVES else "tri"
     fmt = "aresample=%d,aformat=channel_layouts=%s" % (AUDIO_RATE, AUDIO_CHANNELS)
     run(["ffmpeg", "-y", "-v", "error",
          "-ss", "%.6f" % max(a_end - ov, 0.0), "-t", "%.6f" % ov, "-i", aud_a,
          "-ss", "%.6f" % max(b_start - ov, 0.0), "-t", "%.6f" % ov, "-i", aud_b,
-         "-filter_complex", "[0:a]%s[a0];[1:a]%s[a1];[a0][a1]acrossfade=d=%.6f:c1=tri:c2=tri,atrim=0:%.6f[a]"
-         % (fmt, fmt, ov, ov),
+         "-filter_complex", "[0:a]%s[a0];[1:a]%s[a1];[a0][a1]acrossfade=d=%.6f:c1=%s:c2=%s,atrim=0:%.6f[a]"
+         % (fmt, fmt, ov, c, c, ov),
          "-map", "[a]", "-c:a", "pcm_s16le", out])
     return out
+
+
+def build_compensated_crossfade_audio(aud_a, a_end, aud_b, b_start, dur_ov, out,
+                                      curve="qsin", slack_b=0.0, avail_a=0.0, avail_b=0.0):
+    """Перекрёстный audio acrossfade произвольной длины без рассинхрона.
+
+    Если отброшенного дубля (slack_b) хватает на dur_ov, сводит напрямую; если не хватает —
+    плавно компенсирует длину крайних окон через atempo (вперёд), сохраняя точную сумму
+    длин (win_a + win_b) равной видео-таймлайну. Возвращает (out, trim_a, trim_b, used_ov).
+    """
+    c = curve if curve in AUDIO_CURVES else "qsin"
+    dur_ov = max(0.0, float(dur_ov))
+    slack_b = max(0.0, float(slack_b))
+    avail_a = max(0.0, float(avail_a))
+    avail_b = max(0.0, float(avail_b))
+
+    used_slack = min(slack_b, dur_ov, avail_a)
+    if dur_ov <= 0.002:
+        build_silence_audio(0.001, out)
+        return out, 0.0, 0.0, 0.0
+
+    if dur_ov - used_slack <= 0.002 and used_slack >= 0.005:
+        build_exact_overlap_audio(aud_a, a_end, aud_b, b_start, used_slack, out, curve=c)
+        return out, used_slack, 0.0, used_slack
+
+    need = dur_ov - used_slack
+    win_a = min(max(need * 1.35, 0.20), avail_a * 0.45)
+    win_b = min(max(need * 1.35, 0.20), avail_b * 0.45)
+    max_need = min(need, win_a * 1.25, win_b * 1.25)
+    if win_a < 0.025 or win_b < 0.025 or max_need < 0.005:
+        if used_slack >= 0.008:
+            build_exact_overlap_audio(aud_a, a_end, aud_b, b_start, used_slack, out, curve=c)
+            return out, used_slack, 0.0, used_slack
+        return None, 0.0, 0.0, 0.0
+
+    need = max_need
+    eff_ov = used_slack + need
+    out_dur = win_a + win_b
+    out_a = win_a + need * 0.5
+    out_b = used_slack + win_b + need * 0.5
+    r_a = max(0.35, min(1.0, win_a / (out_a + 0.012)))
+    r_b = max(0.35, min(1.0, (used_slack + win_b) / (out_b + 0.012)))
+
+    fmt = "aresample=%d,aformat=channel_layouts=%s" % (AUDIO_RATE, AUDIO_CHANNELS)
+    run(["ffmpeg", "-y", "-v", "error",
+         "-ss", "%.6f" % max(a_end - win_a, 0.0), "-t", "%.6f" % win_a, "-i", aud_a,
+         "-ss", "%.6f" % max(b_start - used_slack, 0.0), "-t", "%.6f" % (used_slack + win_b), "-i", aud_b,
+         "-filter_complex",
+         "[0:a]%s,%s,apad=whole_dur=%.6f,atrim=0:%.6f,asetpts=PTS-STARTPTS[sa];"
+         "[1:a]%s,%s,apad=whole_dur=%.6f,atrim=0:%.6f,asetpts=PTS-STARTPTS[sb];"
+         "[sa][sb]acrossfade=d=%.6f:c1=%s:c2=%s,atrim=0:%.6f[a]"
+         % (fmt, _atempo_chain(r_a), out_a, out_a,
+            fmt, _atempo_chain(r_b), out_b, out_b,
+            eff_ov, c, c, out_dur),
+         "-map", "[a]", "-c:a", "pcm_s16le", out])
+    return out, win_a, win_b, eff_ov
+
+
+def parse_audio_overrides(spec):
+    """Разбирает строку --audio-override, напр.: '1:crossfade@250ms:exp,2:dip@120ms:tri,3:cut'."""
+    out = {}
+    if not spec:
+        return out
+    for raw in str(spec).split(","):
+        tok = raw.strip()
+        if not tok:
+            continue
+        if ":" not in tok:
+            raise SystemExit(_msg(
+                "Invalid --audio-override token '%s' (expected N:mode[@ms][:curve])" % tok,
+                "Некорректный формат --audio-override '%s' (нужно N:режим[@мс][:кривая])" % tok,
+            ))
+        idx_s, rest = tok.split(":", 1)
+        try:
+            idx = int(idx_s.strip()) - 1
+            if idx < 0:
+                raise ValueError
+        except ValueError:
+            raise SystemExit(_msg(
+                "Invalid seam index in --audio-override: '%s'" % idx_s,
+                "Некорректный номер стыка в --audio-override: '%s'" % idx_s,
+            ))
+        parts = [p.strip().lower() for p in rest.split(":") if p.strip()]
+        if not parts:
+            raise SystemExit(_msg(
+                "Missing audio mode in --audio-override token '%s'" % tok,
+                "Не указан режим звука в --audio-override '%s'" % tok,
+            ))
+        head = parts[0]
+        curve = parts[1] if len(parts) > 1 else None
+        if curve is not None and curve not in AUDIO_CURVES:
+            raise SystemExit(_msg(
+                "Unknown audio curve '%s' (allowed: %s)" % (curve, ", ".join(AUDIO_CURVES)),
+                "Неизвестная кривая звука '%s' (допустимы: %s)" % (curve, ", ".join(AUDIO_CURVES)),
+            ))
+        ms_val = None
+        if "@" in head:
+            m_name, ms_txt = head.split("@", 1)
+            ms_txt = ms_txt.strip().rstrip("ms").strip()
+            try:
+                ms_val = max(0, int(round(float(ms_txt))))
+            except ValueError:
+                raise SystemExit(_msg(
+                    "Invalid duration in --audio-override '%s'" % tok,
+                    "Некорректная длина (мс) в --audio-override '%s'" % tok,
+                ))
+        else:
+            m_name = head
+        if m_name in ("none", "hard_cut", "silence"):
+            m_name = "cut"
+        if m_name not in ("auto", "crossfade", "dip", "cut", "morph_stretch", "morph_ambient"):
+            raise SystemExit(_msg(
+                "Unknown audio mode '%s' in --audio-override" % m_name,
+                "Неизвестный режим звука '%s' в --audio-override" % m_name,
+            ))
+        out[idx] = {"mode": m_name, "ms": ms_val, "curve": curve}
+    return out
+
+
+def _audio_override_token(seam, idx_zero):
+    mode = seam.get("audio_mode")
+    ms = seam.get("audio_ms")
+    curve = seam.get("audio_curve")
+    if not mode or (mode == "auto" and ms is None and not curve):
+        return None
+    tok = "%d:%s" % (idx_zero + 1, mode)
+    if ms is not None and mode in ("crossfade", "dip", "auto"):
+        tok += "@%dms" % int(round(ms))
+    if curve and mode != "cut":
+        tok += ":%s" % curve
+    return tok
 
 
 def dip_segments(start, end, fade_in_len, fade_out_len):
@@ -3776,35 +4028,22 @@ def prompt_single_clip_dialog(info, args, here, lang="en"):
     return width, height, fps
 
 
-def prompt_target_format(infos, args, here, lang="en"):
-    """Интерактивный выбор разрешения, fit (pad/crop), FPS и --interp, если параметры роликов различаются."""
+def prompt_target_format(infos, args, here, lang="en", force_dialog=False, force_auto=False):
+    """Интерактивный выбор разрешения, fit (pad/crop), FPS и --interp при --dialog или отличиях роликов."""
     def_w = int(args.width or infos[0].get("width") or 1280)
     def_h = int(args.height or infos[0].get("height") or 720)
     def_fps = float(pick_fps(infos, args))
+
+    if force_auto:
+        return def_w, def_h, def_fps
 
     interactive_mode = (
         getattr(args, "mode", "auto") == "manual"
         or getattr(args, "interactive", False)
     )
-    if len(infos) == 1:
-        has_explicit_cli = (
-            getattr(args, "_width_explicit", args.width is not None)
-            or getattr(args, "_height_explicit", args.height is not None)
-            or getattr(args, "_fps_explicit", args.fps is not None)
-            or getattr(args, "_fps_pick_explicit", False)
-            or getattr(args, "_interp_explicit", False)
-            or getattr(args, "_upscale_explicit", False)
-            or getattr(args, "_fit_explicit", False)
-            or getattr(args, "_crop_anchor_explicit", False)
-            or getattr(args, "_mode_explicit", False)
-            or getattr(args, "_seam_vfi_explicit", False)
-            or bool(getattr(args, "seam_override", None))
-            or bool(getattr(args, "seam_preset", None))
-        )
-        if not has_explicit_cli:
-            return prompt_single_clip_dialog(infos[0], args, here, lang=lang)
+    if len(infos) == 1 and not force_dialog:
         return def_w, def_h, def_fps
-    if not interactive_mode and getattr(args, "overwrite", False):
+    if not interactive_mode and not force_dialog and getattr(args, "overwrite", False):
         return def_w, def_h, def_fps
 
     ordered_sizes = []
@@ -3831,12 +4070,12 @@ def prompt_target_format(infos, args, here, lang="en"):
             fps_counts[key] += 1
 
     need_res_prompt = (
-        len(ordered_sizes) > 1
+        (force_dialog or len(ordered_sizes) > 1)
         and args.width is None
         and args.height is None
     )
     need_fps_prompt = (
-        len(ordered_fps) > 1
+        (force_dialog or len(ordered_fps) > 1)
         and args.fps is None
         and not getattr(args, "_fps_pick_explicit", False)
     )
@@ -4353,6 +4592,501 @@ def prompt_target_format(infos, args, here, lang="en"):
             ))
 
     return width, height, fps
+
+
+def _prompt_output_path_or_dir(default_val, lang="en", is_dir=False):
+    """Спрашивает путь к выходному файлу/папке в --dialog (Enter -> оставить default / автопапку join_video_<N>)."""
+    label = (
+        _tr(lang,
+            "Output directory [Enter=%s]: " % (default_val or "auto join_video_<N>"),
+            "Папка вывода [Enter=%s]: " % (default_val or "автопапка join_video_<N>"))
+        if is_dir else
+        _tr(lang,
+            "Output file path [Enter=%s]: " % (default_val or "auto join_video_<N>"),
+            "Путь к итоговому файлу [Enter=%s]: " % (default_val or "автопапка join_video_<N>"))
+    )
+    try:
+        raw = input(label).strip()
+    except EOFError:
+        return default_val, True
+    except KeyboardInterrupt:
+        raise SystemExit(_tr(lang, "Aborted by user", "Прервано пользователем"))
+    if not raw:
+        return default_val, False
+    return raw, False
+
+
+def prompt_smooth_dialog(args, here, lang="en"):
+    """Удобный диалог настройки режима smooth (auto / morph / rife / film + при необходимости manual)."""
+    print("")
+    print(_tr(lang, "=== Smooth settings ===", "=== Настройки smooth (сглаживание скачков) ==="))
+    print(_tr(lang, "  1) auto  - automatic per-jump smoothing (default)",
+              "  1) auto  - автоматическое сглаживание скачков (по умолчанию)"))
+    print(_tr(lang, "  2) morph - FILM morph bridge across jumps (ComfyUI)",
+              "  2) morph - морф-мост FILM на каждом скачке (ComfyUI)"))
+    print(_tr(lang, "  3) rife  - RIFE VFI smoothing across jumps (ComfyUI)",
+              "  3) rife  - сглаживание через RIFE (ComfyUI)"))
+    print(_tr(lang, "  4) film  - FILM VFI smoothing across jumps (ComfyUI)",
+              "  4) film  - сглаживание через FILM (ComfyUI)"))
+    def_choice = "auto"
+    if getattr(args, "seam_mode", "auto") == "morph" and getattr(args, "seam_vfi", "none") == "film":
+        def_choice = "morph"
+    elif getattr(args, "seam_vfi", "none") in ("rife", "film"):
+        def_choice = args.seam_vfi
+    eof_hit = False
+    while True:
+        try:
+            raw = input(_tr(
+                lang,
+                "Smooth strategy [1..4 or auto/morph/rife/film, Enter=%s]: " % def_choice,
+                "Способ smooth [1..4 или auto/morph/rife/film, Enter=%s]: " % def_choice,
+            )).strip().lower()
+        except EOFError:
+            eof_hit = True
+            break
+        except KeyboardInterrupt:
+            raise SystemExit(_tr(lang, "Aborted by user", "Прервано пользователем"))
+        if raw == "":
+            raw = def_choice
+        if raw in ("1", "auto"):
+            args.seam_mode = "auto"
+            args.seam_vfi = "none"
+            args.workflow = None
+            args.user_workflow = None
+            break
+        if raw in ("2", "morph"):
+            args.seam_mode = "morph"
+            args.seam_vfi = "film"
+            args.workflow = os.path.join(here, SEAM_WORKFLOWS[("morph", "film")])
+            args.user_workflow = None
+            break
+        if raw in ("3", "rife", "ripe"):
+            args.seam_mode = "auto"
+            args.seam_vfi = "rife"
+            args.workflow = os.path.join(here, SEAM_WORKFLOWS[("morph", "rife")])
+            args.user_workflow = None
+            break
+        if raw in ("4", "film"):
+            args.seam_mode = "auto"
+            args.seam_vfi = "film"
+            args.workflow = os.path.join(here, SEAM_WORKFLOWS[("morph", "film")])
+            args.user_workflow = None
+            break
+        print(_tr(lang, "  Enter 1..4 or auto / morph / rife / film.",
+                  "  Введите 1..4 или auto / morph / rife / film."))
+
+    if not eof_hit and not getattr(args, "_mode_explicit", False):
+        try:
+            rev = input(_tr(
+                lang,
+                "Review each detected jump manually? [y/N]: ",
+                "Выбирать режим для каждого скачка вручную (manual)? [y/N]: ",
+            )).strip().lower()
+        except EOFError:
+            rev = ""
+            eof_hit = True
+        except KeyboardInterrupt:
+            raise SystemExit(_tr(lang, "Aborted by user", "Прервано пользователем"))
+        if rev in ("y", "yes", "д", "да"):
+            args.mode = "manual"
+    return not eof_hit
+
+
+def prompt_upscale_dialog(infos, args, here, lang="en"):
+    """Удобный диалог настройки режима upscale (разрешение, способ расширения и/или обрезки fit)."""
+    ref_w = int(infos[0].get("width") or 720)
+    ref_h = int(infos[0].get("height") or 1280)
+    def_w, def_h = _default_upscale_size(ref_w, ref_h)
+    width = getattr(args, "width", None) or def_w
+    height = getattr(args, "height", None) or def_h
+
+    print("")
+    if len(infos) == 1:
+        print(_tr(
+            lang,
+            "=== Upscale settings (%s: %dx%d) ===" % (infos[0]["name"], ref_w, ref_h),
+            "=== Настройки upscale (%s: %dx%d) ===" % (infos[0]["name"], ref_w, ref_h),
+        ))
+    else:
+        sizes_txt = ", ".join("%dx%d" % s for s in sorted(set((i.get("width"), i.get("height")) for i in infos)))
+        print(_tr(
+            lang,
+            "=== Upscale batch (%d clips: %s) ===" % (len(infos), sizes_txt),
+            "=== Настройки upscale для папки (%d рол.: %s) ===" % (len(infos), sizes_txt),
+        ))
+
+    eof_hit = False
+    if not (getattr(args, "_width_explicit", False) and getattr(args, "_height_explicit", False)):
+        s1440 = 1440.0 / float(max(1, min(ref_w, ref_h)))
+        cand_1440 = (max(16, int(round(ref_w * s1440 / 2.0)) * 2), max(16, int(round(ref_h * s1440 / 2.0)) * 2))
+        cand_2x = (max(16, int(round(ref_w * 2.0 / 2.0)) * 2), max(16, int(round(ref_h * 2.0 / 2.0)) * 2))
+        print("  1) %dx%d (%s)" % (width, height, _tr(lang, "default", "по умолч.")))
+        print("  2) %dx%d (1440p)" % cand_1440)
+        print("  3) %dx%d (2x)" % cand_2x)
+        while True:
+            try:
+                raw = _input_with_prefill(
+                    _tr(lang, "Target WxH [1..3 or WxH, Enter=%dx%d]: " % (width, height),
+                        "Целевой WxH [1..3 или WxH, Enter=%dx%d]: " % (width, height)),
+                    "%dx%d" % (width, height),
+                ).strip()
+            except EOFError:
+                eof_hit = True
+                break
+            except KeyboardInterrupt:
+                raise SystemExit(_tr(lang, "Aborted by user", "Прервано пользователем"))
+            if raw in ("", "1"):
+                break
+            if raw == "2":
+                width, height = cand_1440
+                break
+            if raw == "3":
+                width, height = cand_2x
+                break
+            parsed = _parse_wh_text(raw)
+            if parsed:
+                width, height, _ = parsed
+                break
+            print(_tr(lang, "  Enter 1..3 or WxH (e.g. 1080x1920).",
+                      "  Введите 1..3 или WxH (напр. 1080x1920)."))
+
+    has_smaller_src = any((i.get("width") or 0) < width or (i.get("height") or 0) < height for i in infos)
+    if not eof_hit and has_smaller_src and not getattr(args, "_upscale_explicit", False):
+        print(_tr(lang, "Choose upscale method:", "Выберите способ увеличения:"))
+        print(_tr(lang, "  1) seedvr2  - AI SeedVR2 (default)", "  1) seedvr2  - нейросеть SeedVR2 (по умолч.)"))
+        print(_tr(lang, "  2) cpu_cas  - CPU Lanczos + CAS sharpen", "  2) cpu_cas  - CPU Lanczos + резкость CAS"))
+        print(_tr(lang, "  3) cpu      - CPU Lanczos", "  3) cpu      - CPU Lanczos"))
+        while True:
+            try:
+                uraw = input(_tr(lang, "Upscale method [1..3, Enter=seedvr2]: ",
+                                 "Способ апскейла [1..3, Enter=seedvr2]: ")).strip().lower()
+            except EOFError:
+                eof_hit = True
+                break
+            except KeyboardInterrupt:
+                raise SystemExit(_tr(lang, "Aborted by user", "Прервано пользователем"))
+            if uraw in ("", "1", "seedvr2", "gpu"):
+                args.upscale = "seedvr2"
+                break
+            if uraw in ("2", "cpu_cas", "cas"):
+                args.upscale = "cpu_cas"
+                break
+            if uraw in ("3", "cpu"):
+                args.upscale = "cpu"
+                break
+            print(_tr(lang, "  Enter 1..3 or seedvr2 / cpu_cas / cpu.",
+                      "  Введите 1..3 или seedvr2 / cpu_cas / cpu."))
+
+    stats_list = [_clip_fit_stats(int(i.get("width") or ref_w), int(i.get("height") or ref_h), width, height) for i in infos]
+    aspect_diff = any(st["pad_gap"] >= 2 for st in stats_list)
+    downscale_any = any((int(i.get("width") or 0) > width or int(i.get("height") or 0) > height) for i in infos)
+    if not eof_hit and (aspect_diff or downscale_any) and not getattr(args, "_fit_explicit", False):
+        print(_tr(lang, "Target aspect/size fit:", "Способ вписывания / обрезки (fit):"))
+        print(_tr(lang, "  1) crop center  2) crop top  3) crop bottom", "  1) обрезка центр  2) обрезка верх  3) обрезка низ"))
+        print(_tr(lang, "  4) pad (bars)   5) blur      6) stretch", "  4) поля (pad)     5) размытие     6) растяжение"))
+        if has_smaller_src:
+            print(_tr(lang, "  7) outpaint (ProPainter AI)", "  7) outpaint (дорисовка краёв ИИ)"))
+        while True:
+            try:
+                fraw = input(_tr(lang, "Fit [1..7, Enter=%s]: " % args.fit,
+                                 "Способ fit [1..7, Enter=%s]: " % args.fit)).strip().lower()
+            except EOFError:
+                eof_hit = True
+                break
+            except KeyboardInterrupt:
+                raise SystemExit(_tr(lang, "Aborted by user", "Прервано пользователем"))
+            if fraw == "":
+                break
+            if fraw in ("1", "center", "crop"):
+                args.fit = "crop"; args.crop_anchor = "center"; break
+            if fraw in ("2", "top"):
+                args.fit = "crop"; args.crop_anchor = "top"; break
+            if fraw in ("3", "bottom"):
+                args.fit = "crop"; args.crop_anchor = "bottom"; break
+            if fraw in ("4", "pad"):
+                args.fit = "pad"; break
+            if fraw in ("5", "blur"):
+                args.fit = "blur"; break
+            if fraw in ("6", "stretch"):
+                args.fit = "stretch"; break
+            if fraw in ("7", "outpaint") and has_smaller_src:
+                args.fit = "outpaint"; break
+            print(_tr(lang, "  Invalid fit choice.", "  Некорректный выбор fit."))
+
+    args.width = width
+    args.height = height
+    return width, height
+
+
+def prompt_fps_dialog(infos, args, here, lang="en"):
+    """Удобный диалог настройки режима fps (целевой FPS и метод интерполяции)."""
+    src_fps = float(infos[0].get("fps") or 24.0)
+    min_src_fps = min(float(i.get("fps") or src_fps) for i in infos)
+    def_fps = float(args.fps) if getattr(args, "fps", None) else (48.0 if abs(min_src_fps - 24.0) < 1.0 else max(30.0, round(min_src_fps * 2.0, 2)))
+    def_tok = _format_fps_token(def_fps)
+    fps = float(args.fps) if getattr(args, "fps", None) else def_fps
+
+    print("")
+    if len(infos) == 1:
+        print(_tr(
+            lang,
+            "=== FPS settings (%s: %s fps, %d frames) ===" % (infos[0]["name"], _format_fps_token(src_fps), infos[0].get("frames") or 0),
+            "=== Настройки FPS (%s: %s fps, %d кадров) ===" % (infos[0]["name"], _format_fps_token(src_fps), infos[0].get("frames") or 0),
+        ))
+    else:
+        fps_list = ", ".join(_format_fps_token(f) for f in sorted(set(round(float(i.get("fps") or 0), 3) for i in infos if i.get("fps"))))
+        print(_tr(
+            lang,
+            "=== FPS batch settings (%d clips: %s fps) ===" % (len(infos), fps_list),
+            "=== Настройки FPS для папки (%d рол.: %s fps) ===" % (len(infos), fps_list),
+        ))
+
+    eof_hit = False
+    if not getattr(args, "_fps_explicit", False):
+        while True:
+            try:
+                raw = _input_with_prefill(
+                    _tr(lang,
+                        "Target FPS [Enter=%s, e.g. 48 or 60]: " % def_tok,
+                        "Целевой FPS [Enter=%s, напр. 48 или 60]: " % def_tok),
+                    def_tok,
+                ).strip()
+            except EOFError:
+                eof_hit = True
+                break
+            except KeyboardInterrupt:
+                raise SystemExit(_tr(lang, "Aborted by user", "Прервано пользователем"))
+            if raw == "":
+                fps = def_fps
+                break
+            try:
+                val = float(raw.replace(",", "."))
+            except ValueError:
+                val = -1.0
+            if 1.0 <= val <= 240.0:
+                fps = val
+                break
+            print(_tr(lang, "  Enter FPS 1..240.", "  Введите число FPS от 1 до 240."))
+
+    if not eof_hit and fps > min_src_fps + 0.01 and not getattr(args, "_interp_explicit", False):
+        print(_tr(lang, "FPS upsampling method:", "Способ увеличения FPS:"))
+        print(_tr(lang, "  1) rife         - neural RIFE via ComfyUI (default)", "  1) rife         - нейросеть RIFE (ComfyUI, по умолч.)"))
+        print(_tr(lang, "  2) film         - neural Google FILM via ComfyUI", "  2) film         - нейросеть FILM (ComfyUI)"))
+        print(_tr(lang, "  3) minterpolate - smooth CPU motion interpolation", "  3) minterpolate - плавная интерполяция CPU"))
+        print(_tr(lang, "  4) dup          - fast frame duplication (CPU)", "  4) dup          - быстрое дублирование кадров (CPU)"))
+        def_i = getattr(args, "interp", "rife") or "rife"
+        while True:
+            try:
+                iraw = input(_tr(lang,
+                                 "FPS interpolation [1..4, Enter=%s]: " % def_i,
+                                 "Интерполяция FPS [1..4, Enter=%s]: " % def_i)).strip().lower()
+            except EOFError:
+                eof_hit = True
+                break
+            except KeyboardInterrupt:
+                raise SystemExit(_tr(lang, "Aborted by user", "Прервано пользователем"))
+            if iraw == "":
+                args.interp = def_i
+                break
+            if iraw in ("1", "rife"):
+                args.interp = "rife"; break
+            if iraw in ("2", "film"):
+                args.interp = "film"; break
+            if iraw in ("3", "minterpolate", "cpu"):
+                args.interp = "minterpolate"; break
+            if iraw in ("4", "dup"):
+                args.interp = "dup"; break
+            print(_tr(lang, "  Enter 1..4.", "  Введите 1..4."))
+
+    args.fps = fps
+    return fps
+
+
+def prompt_join_seam_dialog(args, here, lang="en"):
+    """Удобный диалог настроек видео-склейки (auto / manual / xfade / VFI) для join --dialog."""
+    print("")
+    print(_tr(lang, "=== Join: Video Seam settings ===", "=== Склейка (join): Настройки видео-стыков ==="))
+    print(_tr(lang, "  1) auto        - smart per-seam join (CPU fades, duplicate trim)",
+              "  1) auto        - умный разбор стыков (CPU, удаление дублей)"))
+    print(_tr(lang, "  2) auto + morph - smart join with FILM morph bridges (ComfyUI)",
+              "  2) auto + morph - умная склейка с морф-мостами FILM (ComfyUI)"))
+    print(_tr(lang, "  3) auto + rife - smart join with RIFE transitions (ComfyUI)",
+              "  3) auto + rife - умная склейка с RIFE-переходами (ComfyUI)"))
+    print(_tr(lang, "  4) manual      - customize EVERY seam individually (video + audio)",
+              "  4) manual      - ручная настройка КАЖДОГО стыка отдельно (видео + звук)"))
+    print(_tr(lang, "  5) xfade       - uniform crossfade across all seams",
+              "  5) xfade       - одинаковый кросс-фейд на всех стыках"))
+    eof_hit = False
+    while True:
+        try:
+            raw = input(_tr(lang, "Video seam mode [1..5, Enter=auto]: ",
+                             "Режим видео-стыков [1..5, Enter=auto]: ")).strip().lower()
+        except EOFError:
+            eof_hit = True
+            break
+        except KeyboardInterrupt:
+            raise SystemExit(_tr(lang, "Aborted by user", "Прервано пользователем"))
+        if raw in ("", "1", "auto"):
+            args.mode = "auto"
+            break
+        if raw in ("2", "morph"):
+            args.mode = "auto"
+            args.seam_mode = "morph"
+            args.seam_vfi = "film"
+            args.workflow = os.path.join(here, SEAM_WORKFLOWS[("morph", "film")])
+            args._seam_vfi_explicit = True
+            break
+        if raw in ("3", "rife"):
+            args.mode = "auto"
+            args.seam_mode = "auto"
+            args.seam_vfi = "rife"
+            args.workflow = os.path.join(here, SEAM_WORKFLOWS[("morph", "rife")])
+            args._seam_vfi_explicit = True
+            break
+        if raw in ("4", "manual"):
+            args.mode = "manual"
+            break
+        if raw in ("5", "xfade"):
+            args.mode = "xfade"
+            try:
+                xraw = input(_tr(lang, "  xfade length in ms [Enter=%d]: " % args.xfade_ms,
+                                 "  Длина xfade в мс [Enter=%d]: " % args.xfade_ms)).strip()
+                if xraw:
+                    args.xfade_ms = max(20, int(xraw))
+            except (EOFError, ValueError):
+                pass
+            break
+        print(_tr(lang, "  Enter 1..5.", "  Введите 1..5."))
+    return not eof_hit
+
+
+def prompt_join_audio_dialog(args, lang="en", has_morph=False):
+    """Отдельный раздел Audio в диалоге join: режим звука, произвольная длина (мс) и форма кривой фейда."""
+    print("")
+    print(_tr(lang, "=== Join: Audio settings ===", "=== Склейка (join): Раздел Audio ==="))
+    cur_mode = getattr(args, "audio_mode", "auto") or "auto"
+    if getattr(args, "no_audio_crossfade", False):
+        cur_mode = "cut"
+    print(_tr(lang, "  1) auto      - smart adaptive audio (exact overlap / declick / morph bridge)",
+              "  1) auto      - адаптивный звук (точное перекрытие / declick / морф-мост)"))
+    print(_tr(lang, "  2) crossfade - overlapping audio crossfade with A/V tempo compensation",
+              "  2) crossfade - нахлёстный кросс-фейд с компенсацией длины (без рассинхрона)"))
+    print(_tr(lang, "  3) dip       - symmetric fade-out + fade-in dip at each seam",
+              "  3) dip       - симметричный провал громкости на стыке"))
+    print(_tr(lang, "  4) cut       - hard cut (silence on morph bridges)",
+              "  4) cut       - жёсткий стык (тишина на морф-мостах)"))
+    eof_hit = False
+    while True:
+        try:
+            raw = input(_tr(lang, "Audio splice type [1..4, Enter=%s]: " % cur_mode,
+                             "Тип склейки звука [1..4, Enter=%s]: " % cur_mode)).strip().lower()
+        except EOFError:
+            eof_hit = True
+            break
+        except KeyboardInterrupt:
+            raise SystemExit(_tr(lang, "Aborted by user", "Прервано пользователем"))
+        if raw == "":
+            raw = cur_mode
+        if raw in ("1", "auto"):
+            args.audio_mode = "auto"
+            args.no_audio_crossfade = False
+            break
+        if raw in ("2", "crossfade", "xfade"):
+            args.audio_mode = "crossfade"
+            args.no_audio_crossfade = False
+            break
+        if raw in ("3", "dip"):
+            args.audio_mode = "dip"
+            args.no_audio_crossfade = False
+            break
+        if raw in ("4", "cut", "none", "off"):
+            args.audio_mode = "cut"
+            args.no_audio_crossfade = True
+            break
+        print(_tr(lang, "  Enter 1..4 or auto / crossfade / dip / cut.",
+                  "  Введите 1..4 или auto / crossfade / dip / cut."))
+
+    if not eof_hit and args.audio_mode in ("crossfade", "dip"):
+        def_ms = getattr(args, "audio_fade_ms", None)
+        if def_ms is None:
+            def_ms = 120 if args.audio_mode == "crossfade" else (getattr(args, "dip_ms", 60) or 60)
+        while True:
+            try:
+                ms_raw = input(_tr(
+                    lang,
+                    "Audio fade/overlap length in ms (arbitrary, Enter=%d ms): " % def_ms,
+                    "Длина аудио-фейда / кросс-фейда в мс (произвольная, Enter=%d мс): " % def_ms,
+                )).strip()
+            except EOFError:
+                eof_hit = True
+                break
+            except KeyboardInterrupt:
+                raise SystemExit(_tr(lang, "Aborted by user", "Прервано пользователем"))
+            if ms_raw == "":
+                args.audio_fade_ms = int(def_ms)
+                break
+            try:
+                val = int(round(float(ms_raw.lower().replace("ms", "").strip())))
+                if val >= 0:
+                    args.audio_fade_ms = val
+                    break
+            except ValueError:
+                pass
+            print(_tr(lang, "  Enter non-negative milliseconds (e.g. 150).",
+                      "  Введите неотрицательное число мс (напр. 150)."))
+
+        if not eof_hit and (args.audio_fade_ms or 0) > 0:
+            cur_curve = getattr(args, "audio_curve", "qsin") or "qsin"
+            print(_tr(lang, "Audio fade curve shape:", "Форма кривой фейда:"))
+            print(_tr(lang, "  1) qsin (smooth S-curve, default)  2) tri (linear)  3) hsin  4) exp  5) log",
+                      "  1) qsin (плавная S-кривая, по умолч.)  2) tri (линейная)  3) hsin  4) exp  5) log"))
+            curve_map = {"1": "qsin", "2": "tri", "3": "hsin", "4": "exp", "5": "log"}
+            while True:
+                try:
+                    craw = input(_tr(lang, "Fade curve [1..5 or name, Enter=%s]: " % cur_curve,
+                                     "Кривая фейда [1..5 или имя, Enter=%s]: " % cur_curve)).strip().lower()
+                except EOFError:
+                    eof_hit = True
+                    break
+                except KeyboardInterrupt:
+                    raise SystemExit(_tr(lang, "Aborted by user", "Прервано пользователем"))
+                if craw == "":
+                    args.audio_curve = cur_curve
+                    break
+                if craw in curve_map:
+                    args.audio_curve = curve_map[craw]
+                    break
+                if craw in AUDIO_CURVES:
+                    args.audio_curve = craw
+                    break
+                print(_tr(lang, "  Enter 1..5 or qsin / tri / hsin / exp / log.",
+                          "  Введите 1..5 или qsin / tri / hsin / exp / log."))
+
+    if not eof_hit and (has_morph or getattr(args, "seam_vfi", "none") != "none"):
+        cur_ma = getattr(args, "morph_audio", "auto") or "auto"
+        try:
+            mraw = input(_tr(
+                lang,
+                "Morph bridge audio style [auto/stretch/ambient, Enter=%s]: " % cur_ma,
+                "Озвучка морф-моста [auto/stretch/ambient, Enter=%s]: " % cur_ma,
+            )).strip().lower()
+        except EOFError:
+            eof_hit = True
+            mraw = ""
+        except KeyboardInterrupt:
+            raise SystemExit(_tr(lang, "Aborted by user", "Прервано пользователем"))
+        if mraw in ("auto", "stretch", "ambient"):
+            args.morph_audio = mraw
+
+    replay_a = ["--audio-mode", args.audio_mode]
+    if getattr(args, "audio_fade_ms", None) is not None and args.audio_mode in ("crossfade", "dip"):
+        replay_a.extend(["--audio-fade-ms", str(args.audio_fade_ms)])
+    if getattr(args, "audio_curve", "qsin") != "qsin" and args.audio_mode in ("crossfade", "dip"):
+        replay_a.extend(["--audio-curve", args.audio_curve])
+    if getattr(args, "morph_audio", "auto") != "auto":
+        replay_a.extend(["--morph-audio", args.morph_audio])
+    print(_tr(lang, "Audio config: %s" % " ".join(replay_a), "Параметры Audio: %s" % " ".join(replay_a)))
+    return not eof_hit
 
 
 # --------------------------------------------------------------------------- сборка
@@ -5173,7 +5907,8 @@ def interactive_seam_review(seams, frames, args, fps, here, lang="en"):
     morph_why = morph_block_reason(args, here)
     cf_why = vfi_crossfade_block_reason(args, here)
     accept_all = False
-    manual_edits = {}  # seam_index (0-based) -> token
+    manual_edits = {}        # seam_index (0-based) -> video override token
+    manual_audio_edits = {}  # seam_index (0-based) -> audio override token
 
     print("")
     print(_tr(lang,
@@ -5327,6 +6062,17 @@ def interactive_seam_review(seams, frames, args, fps, here, lang="en"):
             print("  %s [%s]: %s — %s (%s)%s" % (
                 _tr(lang, "Plan", "План"), psrc, pname, s.get("action"), detail, wf_tag,
             ))
+            a_src = s.get("audio_source") or "auto"
+            a_mod = s.get("audio_mode") or getattr(args, "audio_mode", "auto") or "auto"
+            a_ms = s.get("audio_ms") if s.get("audio_ms") is not None else getattr(args, "audio_fade_ms", None)
+            a_crv = s.get("audio_curve") or getattr(args, "audio_curve", "qsin") or "qsin"
+            if a_mod == "auto" and a_ms is None:
+                a_desc = _tr(lang, "auto", "авто")
+            elif a_mod in ("cut", "ambient", "stretch"):
+                a_desc = a_mod
+            else:
+                a_desc = "%s%s (%s)" % (a_mod, (" %d ms" % a_ms) if a_ms is not None else "", a_crv)
+            print("  %s [%s]: %s" % (_tr(lang, "Audio", "Звук"), a_src, a_desc))
             if s.get("reason"):
                 print("    %s" % s["reason"])
             req_z = int(s.get("zone") or 0)
@@ -5350,9 +6096,88 @@ def interactive_seam_review(seams, frames, args, fps, here, lang="en"):
             print("  %s: %s" % (_tr(lang, "Families", "Семейства"), "  ".join(fam_items)))
             print(_tr(
                 lang,
-                "  Controls: [Enter/a]=accept  [-/+]=shorter/longer  [n]=custom  [b]=prev  [A]=accept all  [q]=quit",
-                "  Управление: [Enter/a]=принять  [-/+]=короче/длиннее  [n]=число  [b]=назад  [A]=принять все  [q]=выход",
+                "  Controls: [Enter/a]=accept  [-/+]=shorter/longer  [n]=custom  [u]=audio  [b]=prev  [A]=accept all  [q]=quit",
+                "  Управление: [Enter/a]=принять  [-/+]=короче/длиннее  [n]=число  [u]=звук  [b]=назад  [A]=принять все  [q]=выход",
             ))
+
+        def _prompt_seam_audio(seam_obj):
+            print(_tr(lang, "  Audio for this seam:", "  Настройка звука на этом стыке:"))
+            print(_tr(lang, "    1) auto       2) crossfade  3) dip  4) cut",
+                      "    1) авто       2) crossfade (нахлёст)  3) dip (провал)  4) cut (резкий)"))
+            if seam_obj.get("action") == "morph":
+                print(_tr(lang, "    5) stretch (morph WSOLA)  6) ambient (morph soft tail)",
+                          "    5) stretch (WSOLA морф)   6) ambient (мягкий хвост)"))
+            cur_am = seam_obj.get("audio_mode") or "auto"
+            while True:
+                try:
+                    araw = input(_tr(lang, "    Audio mode [Enter=%s, b=back]: " % cur_am,
+                                     "    Режим звука [Enter=%s, b=назад]: " % cur_am)).strip().lower()
+                except EOFError:
+                    return
+                except KeyboardInterrupt:
+                    raise SystemExit(_tr(lang, "Aborted by user", "Прервано пользователем"))
+                if araw == "b":
+                    return
+                if araw == "":
+                    am = cur_am
+                    break
+                m_map = {"1": "auto", "auto": "auto", "2": "crossfade", "crossfade": "crossfade",
+                         "3": "dip", "dip": "dip", "4": "cut", "cut": "cut",
+                         "5": "stretch", "stretch": "stretch", "6": "ambient", "ambient": "ambient"}
+                if araw in m_map:
+                    am = m_map[araw]
+                    break
+                print(_tr(lang, "    Enter 1-6 or mode name.", "    Введите 1-6 или название режима."))
+
+            seam_obj["audio_mode"] = am
+            if am in ("auto", "cut", "stretch", "ambient"):
+                seam_obj.pop("audio_ms", None)
+                seam_obj.pop("audio_curve", None)
+                seam_obj["audio_source"] = "auto" if am == "auto" else "manual"
+                return
+            def_ms = seam_obj.get("audio_ms") or (120 if am == "crossfade" else 60)
+            while True:
+                try:
+                    mraw = input(_tr(lang, "    Length in ms [Enter=%d]: " % def_ms,
+                                     "    Длина в мс [Enter=%d]: " % def_ms)).strip().lower()
+                except EOFError:
+                    ms_val = int(def_ms)
+                    break
+                except KeyboardInterrupt:
+                    raise SystemExit(_tr(lang, "Aborted by user", "Прервано пользователем"))
+                if mraw == "":
+                    ms_val = int(def_ms)
+                    break
+                try:
+                    ms_val = int(round(float(mraw.replace("ms", "").strip())))
+                    if ms_val >= 0:
+                        break
+                except ValueError:
+                    pass
+                print(_tr(lang, "    Enter non-negative ms.", "    Введите число мс >= 0."))
+            cur_c = seam_obj.get("audio_curve") or "qsin"
+            print(_tr(lang, "    Curve: 1) qsin  2) tri  3) hsin  4) exp  5) log",
+                      "    Кривая: 1) qsin  2) tri  3) hsin  4) exp  5) log"))
+            cmap = {"1": "qsin", "2": "tri", "3": "hsin", "4": "exp", "5": "log"}
+            c_val = cur_c
+            while True:
+                try:
+                    craw = input(_tr(lang, "    Fade curve [1-5, Enter=%s]: " % cur_c,
+                                     "    Кривая фейда [1-5, Enter=%s]: " % cur_c)).strip().lower()
+                except EOFError:
+                    break
+                except KeyboardInterrupt:
+                    raise SystemExit(_tr(lang, "Aborted by user", "Прервано пользователем"))
+                if craw == "":
+                    break
+                if craw in cmap:
+                    c_val = cmap[craw]; break
+                if craw in AUDIO_CURVES:
+                    c_val = craw; break
+                print(_tr(lang, "    Enter 1-5 or qsin/tri/hsin/exp/log.", "    Введите 1-5 или имя кривой."))
+            seam_obj["audio_ms"] = ms_val
+            seam_obj["audio_curve"] = c_val
+            seam_obj["audio_source"] = "manual"
 
         _render_card()
 
@@ -5360,8 +6185,8 @@ def interactive_seam_review(seams, frames, args, fps, here, lang="en"):
             try:
                 ans = input(_tr(
                     lang,
-                    "  Choice [Enter/a, -/+, 1-5, n, b, A, q]: ",
-                    "  Выбор [Enter/a, -/+, 1-5, n, b, A, q]: ",
+                    "  Choice [Enter/a, -/+, 1-5, n, u, b, A, q]: ",
+                    "  Выбор [Enter/a, -/+, 1-5, n, u, b, A, q]: ",
                 )).strip()
             except EOFError:
                 print(_tr(lang, "  (EOF: accepting remaining proposals)", "  (EOF: принимаем оставшиеся предложения)"))
@@ -5388,6 +6213,15 @@ def interactive_seam_review(seams, frames, args, fps, here, lang="en"):
                 print(_tr(lang,
                           "  Choose 1-5 (or preset name) directly, -/+ to step length, or n for custom numbers.",
                           "  Сразу введите 1-5 (или имя пресета), -/+ для шага длины, либо n для ручного ввода числа."))
+                continue
+            if low == "u":
+                _prompt_seam_audio(s)
+                tok_a = _audio_override_token(s, i)
+                if tok_a and (s.get("audio_mode") or "auto") != "auto":
+                    manual_audio_edits[i] = tok_a
+                else:
+                    manual_audio_edits.pop(i, None)
+                _render_card()
                 continue
 
             # Прямой ввод имени пресета на экране 1 (напр. fade_short, morph_medium)
@@ -5581,13 +6415,20 @@ def interactive_seam_review(seams, frames, args, fps, here, lang="en"):
             break
 
     ordered_tokens = [manual_edits[k] for k in sorted(manual_edits.keys())]
+    ordered_audio_tokens = [manual_audio_edits[k] for k in sorted(manual_audio_edits.keys())]
     args._manual_edits = ordered_tokens
-    if ordered_tokens:
+    args._manual_audio_edits = ordered_audio_tokens
+    if ordered_tokens or ordered_audio_tokens:
         vfi_hint = ("--seam-vfi %s " % args.seam_vfi) if getattr(args, "_vfi_backend_chosen", False) else ""
+        parts_r = []
+        if ordered_tokens:
+            parts_r.append('--seam-override "%s"' % ",".join(ordered_tokens))
+        if ordered_audio_tokens:
+            parts_r.append('--audio-override "%s"' % ",".join(ordered_audio_tokens))
         print("")
         print(_tr(lang,
-                  'Replay manual choices with: %s--seam-override "%s"' % (vfi_hint, ",".join(ordered_tokens)),
-                  'Повтор этих же правок без диалога: %s--seam-override "%s"' % (vfi_hint, ",".join(ordered_tokens))))
+                  "Replay manual choices with: %s%s" % (vfi_hint, " ".join(parts_r)),
+                  "Повтор этих же правок без диалога: %s%s" % (vfi_hint, " ".join(parts_r))))
     return seams
 
 
@@ -5674,14 +6515,16 @@ def build_blend_zone(clip_a, clip_b, keep, seam, zone, fps, out):
     return out
 
 
-def build_zone_audio(auds, base, seam, zone, fps, out, seam_class="different"):
-    """Звук зоны растворения: адаптивная кривая (tri/qsin) и cap окна на длинных зонах."""
+def build_zone_audio(auds, base, seam, zone, fps, out, seam_class="different", curve=None, fade_dur=None):
+    """Звук зоны растворения: адаптивная или явная кривая и длина перекрытия."""
     dur = zone / float(fps)
     a_end = base[seam][1]
     b_start = base[seam + 1][0]
-    curve = "tri" if seam_class == "same_plan" else "qsin"
+    if curve not in AUDIO_CURVES:
+        curve = "tri" if seam_class == "same_plan" else "qsin"
     fmt = "aresample=%d,aformat=channel_layouts=%s" % (AUDIO_RATE, AUDIO_CHANNELS)
-    if dur <= 0.42:
+    target_ov = float(fade_dur) if (fade_dur is not None and fade_dur > 0) else None
+    if target_ov is None and dur <= 0.42:
         run(["ffmpeg", "-y", "-v", "error",
              "-ss", "%.6f" % max(a_end - dur, 0.0), "-t", "%.6f" % dur, "-i", auds[seam],
              "-ss", "%.6f" % b_start, "-t", "%.6f" % dur, "-i", auds[seam + 1],
@@ -5690,7 +6533,16 @@ def build_zone_audio(auds, base, seam, zone, fps, out, seam_class="different"):
              % (fmt, fmt, dur, curve, curve, dur),
              "-map", "[a]", "-c:a", "pcm_s16le", out])
         return out
-    ov = min(MAX_AUDIO_OVERLAP_S, dur * 0.6)
+    ov = min(dur, target_ov) if target_ov is not None else min(MAX_AUDIO_OVERLAP_S, dur * 0.6)
+    if ov >= dur - 0.002:
+        run(["ffmpeg", "-y", "-v", "error",
+             "-ss", "%.6f" % max(a_end - dur, 0.0), "-t", "%.6f" % dur, "-i", auds[seam],
+             "-ss", "%.6f" % b_start, "-t", "%.6f" % dur, "-i", auds[seam + 1],
+             "-filter_complex",
+             "[0:a]%s[a0];[1:a]%s[a1];[a0][a1]acrossfade=d=%.6f:c1=%s:c2=%s,atrim=0:%.6f[a]"
+             % (fmt, fmt, dur, curve, curve, dur),
+             "-map", "[a]", "-c:a", "pcm_s16le", out])
+        return out
     pad = (dur - ov) / 2.0
     pad_tail = dur - pad - ov
     z_a0 = max(a_end - dur, 0.0)
@@ -5754,10 +6606,13 @@ def build_segments(clips_norm, frames, seams, keep, fps, tmp, zones):
     return out
 
 
-def build_xfade(clips_norm, clips_aud, fps, xfade_ms, tmp, audio_crossfade=True):
-    """Кросс-фейд по цепочке одним графом ffmpeg: видео - xfade, звук - acrossfade (или прямой стык)."""
+def build_xfade(clips_norm, clips_aud, fps, xfade_ms, tmp, audio_crossfade=True,
+                audio_mode="auto", audio_fade_ms=None, audio_curve="qsin"):
+    """Кросс-фейд по цепочке одним графом ffmpeg: видео - xfade, звук - acrossfade / dip / cut."""
     n = len(clips_norm)
     dur = xfade_ms / 1000.0
+    curve = audio_curve if audio_curve in AUDIO_CURVES else "qsin"
+    eff_mode = "cut" if (not audio_crossfade or audio_mode == "cut") else audio_mode
     inputs = []
     for c in clips_norm:
         inputs += ["-i", c]
@@ -5775,8 +6630,44 @@ def build_xfade(clips_norm, clips_aud, fps, xfade_ms, tmp, audio_crossfade=True)
     if n == 1:
         parts.append("[0:v]null[vout]")
         cur = "vout"
-    if audio_crossfade or n == 1:
-        aud_ov = min(MAX_AUDIO_OVERLAP_S, dur) if dur > 0.42 else dur
+    if eff_mode == "cut" and n > 1:
+        half = dur / 2.0
+        achains = []
+        for i in range(n):
+            st = half if i > 0 else 0.0
+            en = max(durs[i] - (half if i < n - 1 else 0.0), st + 0.001)
+            parts.append("[%d:a]atrim=start=%.6f:end=%.6f,asetpts=PTS-STARTPTS,"
+                         "aresample=%d,aformat=channel_layouts=%s[a%d]"
+                         % (n + i, st, en, AUDIO_RATE, AUDIO_CHANNELS, i))
+            achains.append("[a%d]" % i)
+        parts.append("%sconcat=n=%d:v=0:a=1[aout]" % ("".join(achains), n))
+        acur = "aout"
+    elif eff_mode == "dip" and n > 1:
+        half = dur / 2.0
+        fade_len = min(half * 0.95, max(0.0, (audio_fade_ms if audio_fade_ms is not None else 60) / 1000.0))
+        achains = []
+        for i in range(n):
+            st = half if i > 0 else 0.0
+            en = max(durs[i] - (half if i < n - 1 else 0.0), st + 0.001)
+            seg_len = en - st
+            f_chain = []
+            if fade_len > 0.001 and i > 0:
+                f_chain.append("afade=t=in:st=0:d=%.6f:curve=%s" % (min(fade_len, seg_len / 2.0), curve))
+            if fade_len > 0.001 and i < n - 1:
+                fo = min(fade_len, seg_len / 2.0)
+                f_chain.append("afade=t=out:st=%.6f:d=%.6f:curve=%s" % (max(seg_len - fo, 0.0), fo, curve))
+            f_str = ("," + ",".join(f_chain)) if f_chain else ""
+            parts.append("[%d:a]atrim=start=%.6f:end=%.6f,asetpts=PTS-STARTPTS,"
+                         "aresample=%d,aformat=channel_layouts=%s%s[a%d]"
+                         % (n + i, st, en, AUDIO_RATE, AUDIO_CHANNELS, f_str, i))
+            achains.append("[a%d]" % i)
+        parts.append("%sconcat=n=%d:v=0:a=1[aout]" % ("".join(achains), n))
+        acur = "aout"
+    else:
+        if audio_fade_ms is not None and audio_fade_ms > 0:
+            aud_ov = min(dur, max(0.01, audio_fade_ms / 1000.0))
+        else:
+            aud_ov = min(MAX_AUDIO_OVERLAP_S, dur) if dur > 0.42 else dur
         pad_trim = max(0.0, (dur - aud_ov) / 2.0)
         for i in range(n):
             st_trim = pad_trim if (i > 0 and pad_trim > 0.0005) else 0.0
@@ -5791,23 +6682,11 @@ def build_xfade(clips_norm, clips_aud, fps, xfade_ms, tmp, audio_crossfade=True)
         acur = "a0"
         for i in range(1, n):
             nxt = "af%d" % i
-            parts.append("[%s][a%d]acrossfade=d=%.3f:c1=qsin:c2=qsin[%s]" % (acur, i, aud_ov, nxt))
+            parts.append("[%s][a%d]acrossfade=d=%.3f:c1=%s:c2=%s[%s]" % (acur, i, aud_ov, curve, curve, nxt))
             acur = nxt
         if n == 1:
             parts.append("[a0]anull[aout]")
             acur = "aout"
-    else:
-        half = dur / 2.0
-        achains = []
-        for i in range(n):
-            st = half if i > 0 else 0.0
-            en = max(durs[i] - (half if i < n - 1 else 0.0), st + 0.001)
-            parts.append("[%d:a]atrim=start=%.6f:end=%.6f,asetpts=PTS-STARTPTS,"
-                         "aresample=%d,aformat=channel_layouts=%s[a%d]"
-                         % (n + i, st, en, AUDIO_RATE, AUDIO_CHANNELS, i))
-            achains.append("[a%d]" % i)
-        parts.append("%sconcat=n=%d:v=0:a=1[aout]" % ("".join(achains), n))
-        acur = "aout"
     graph = ";".join(parts)
     out = os.path.join(tmp, "xfade.mp4")
     cmd = ["ffmpeg", "-y", "-v", "error"] + inputs + [
@@ -6142,23 +7021,62 @@ def _assemble_segments_and_audio(norm, auds, frames, seams, args, fps, width, he
     dip_ms = getattr(args, "dip_ms", 60)
     dip_ms_explicit = getattr(args, "_dip_ms_explicit", False)
     morph_audio_opt = getattr(args, "morph_audio", "auto")
+    global_audio_mode = getattr(args, "audio_mode", "auto") or "auto"
+    if not audio_cf:
+        global_audio_mode = "cut"
+    global_audio_curve = getattr(args, "audio_curve", None)
+    audio_ov_map = parse_audio_overrides(getattr(args, "audio_override", None))
+    for idx_ov, ov_spec in audio_ov_map.items():
+        if 0 <= idx_ov < len(seams):
+            seams[idx_ov]["audio_mode"] = ov_spec["mode"]
+            if ov_spec.get("ms") is not None:
+                seams[idx_ov]["audio_ms"] = ov_spec["ms"]
+            if ov_spec.get("curve"):
+                seams[idx_ov]["audio_curve"] = ov_spec["curve"]
+            seams[idx_ov]["audio_source"] = "manual"
+
+    report["audio"] = {
+        "mode": global_audio_mode,
+        "fade_ms": custom_fade_ms,
+        "curve": global_audio_curve or "auto",
+        "morph_audio": morph_audio_opt,
+    }
+
     seam_fade_s = [0.0] * len(seams)
     seam_fade_curve = ["qsin"] * len(seams)
+    seam_audio_off = [False] * len(seams)
+    seam_eff_mode = ["auto"] * len(seams)
+    seam_eff_ms = [None] * len(seams)
     exact_ov = {}
+    comp_ov = {}
     morph_stretch = {}
 
     for i, s in enumerate(seams):
+        eff_mode = s.get("audio_mode") or global_audio_mode
+        eff_ms = s.get("audio_ms") if s.get("audio_ms") is not None else custom_fade_ms
+        eff_curve = s.get("audio_curve") or global_audio_curve
+        if eff_mode == "cut":
+            seam_audio_off[i] = True
+        seam_eff_mode[i] = eff_mode
+        seam_eff_ms[i] = eff_ms
+
         if s["zone"]:
-            if not audio_cf:
+            if seam_audio_off[i]:
                 s["audio"] = "silence" if s["action"] == "morph" else "hard_cut"
+                s["audio_detail"] = {"mode": "cut", "ms": 0, "curve": None, "source": s.get("audio_source", "auto")}
             elif s["action"] == "morph":
                 dur = s["zone"] / float(fps)
-                if dur <= MORPH_MICRO_AUDIO_MAX_S:
-                    s["audio"] = "morph_crossfade"
-                else:
+                use_curve = eff_curve if eff_curve in AUDIO_CURVES else ("tri" if s.get("class") == "same_plan" else "qsin")
+                if eff_mode == "dip":
+                    s["audio"] = "dip_fade"
+                    s["audio_detail"] = {"mode": "dip", "ms": eff_ms or int(round(dur * 1000)), "curve": use_curve, "source": s.get("audio_source", "auto")}
+                elif eff_mode == "morph_ambient":
+                    s["audio"] = "morph_ambient"
+                    s["audio_detail"] = {"mode": "morph_ambient", "ms": int(round(dur * 1000)), "curve": use_curve, "source": s.get("audio_source", "auto")}
+                elif eff_mode == "morph_stretch" or (dur > MORPH_MICRO_AUDIO_MAX_S):
                     avail_a = orig_spans[i][1] - orig_spans[i][0]
                     avail_b = orig_spans[i + 1][1] - orig_spans[i + 1][0]
-                    chosen_ma = morph_audio_opt
+                    chosen_ma = "stretch" if eff_mode == "morph_stretch" else morph_audio_opt
                     if chosen_ma == "auto":
                         chosen_ma = detect_morph_audio_mode(
                             auds[i], orig_spans[i][1],
@@ -6175,41 +7093,86 @@ def _assemble_segments_and_audio(norm, auds, frames, seams, args, fps, width, he
                                 and (win_b / (win_b + half_est)) >= 0.26):
                             spans[i][1] -= win_a
                             spans[i + 1][0] += win_b
-                            morph_stretch[i] = (win_a, win_b, orig_spans[i][1], orig_spans[i + 1][0])
+                            morph_stretch[i] = (win_a, win_b, orig_spans[i][1], orig_spans[i + 1][0], use_curve)
                             s["audio"] = "morph_stretch"
                         else:
                             s["audio"] = "morph_ambient"
                     else:
                         s["audio"] = "morph_ambient"
+                    s["audio_detail"] = {"mode": s["audio"], "ms": int(round(dur * 1000)), "curve": use_curve, "source": s.get("audio_source", "auto")}
+                else:
+                    s["audio"] = "morph_crossfade"
+                    s["audio_detail"] = {"mode": "crossfade", "ms": int(round(dur * 1000)), "curve": use_curve, "source": s.get("audio_source", "auto")}
+            else:
+                use_curve = eff_curve if eff_curve in AUDIO_CURVES else ("tri" if s.get("class") == "same_plan" else "qsin")
+                seam_fade_curve[i] = use_curve
+                s["audio_detail"] = {"mode": eff_mode, "ms": eff_ms, "curve": use_curve, "source": s.get("audio_source", "auto")}
             continue
 
-        if not audio_cf:
+        if seam_audio_off[i]:
             seam_fade_s[i] = 0.0
             s["audio"] = "hard_cut"
-        elif args.mode == "dip":
-            ms = custom_fade_ms if custom_fade_ms is not None else dip_ms
+            s["audio_detail"] = {"mode": "cut", "ms": 0, "curve": None, "source": s.get("audio_source", "auto")}
+        elif eff_mode == "crossfade":
+            ms = eff_ms if eff_ms is not None else 120
+            use_curve = eff_curve if eff_curve in AUDIO_CURVES else "qsin"
+            if ms <= 0:
+                seam_fade_s[i] = 0.0
+                s["audio"] = "hard_cut"
+            else:
+                dur_ov = ms / 1000.0
+                slack_b = base[i + 1][0] if s.get("action") == "drop_duplicate" and s.get("matched") else 0.0
+                avail_a = spans[i][1] - spans[i][0]
+                avail_b = spans[i + 1][1] - spans[i + 1][0]
+                ov_path = os.path.join(tmp, "acomp_%02d.wav" % i)
+                res_path, ta, tb, used_ov = build_compensated_crossfade_audio(
+                    auds[i], orig_spans[i][1], auds[i + 1], orig_spans[i + 1][0],
+                    dur_ov, ov_path, curve=use_curve, slack_b=slack_b,
+                    avail_a=avail_a, avail_b=avail_b,
+                )
+                if res_path:
+                    spans[i][1] -= ta
+                    spans[i + 1][0] += tb
+                    comp_ov[i] = res_path
+                    s["audio"] = "compensated_crossfade" if abs(tb) > 0.001 else "exact_crossfade"
+                else:
+                    seam_fade_s[i] = dur_ov
+                    seam_fade_curve[i] = use_curve
+                    s["audio"] = "crossfade"
+            s["audio_detail"] = {"mode": "crossfade", "ms": ms, "curve": use_curve, "source": s.get("audio_source", "auto")}
+        elif eff_mode == "dip" or (eff_mode == "auto" and args.mode == "dip"):
+            ms = eff_ms if eff_ms is not None else dip_ms
+            use_curve = eff_curve if eff_curve in AUDIO_CURVES else "qsin"
             seam_fade_s[i] = max(0.0, ms / 1000.0)
+            seam_fade_curve[i] = use_curve
             s["audio"] = "dip_fade" if ms > 0 else "hard_cut"
-        elif custom_fade_ms is not None:
-            seam_fade_s[i] = max(0.0, custom_fade_ms / 1000.0)
-            s["audio"] = "crossfade" if custom_fade_ms > 0 else "hard_cut"
+            s["audio_detail"] = {"mode": "dip", "ms": ms, "curve": use_curve, "source": s.get("audio_source", "auto")}
+        elif eff_ms is not None:
+            use_curve = eff_curve if eff_curve in AUDIO_CURVES else "qsin"
+            seam_fade_s[i] = max(0.0, eff_ms / 1000.0)
+            seam_fade_curve[i] = use_curve
+            s["audio"] = "crossfade" if eff_ms > 0 else "hard_cut"
+            s["audio_detail"] = {"mode": eff_mode, "ms": eff_ms, "curve": use_curve, "source": s.get("audio_source", "auto")}
         elif s.get("action") == "drop_duplicate":
             slack_b = base[i + 1][0]
             len_a = orig_spans[i][1] - orig_spans[i][0]
             ov = min(DEFAULT_EXACT_OVERLAP_S, slack_b, len_a * 0.42)
+            use_curve = eff_curve if eff_curve in AUDIO_CURVES else "tri"
             if s.get("matched") and ov >= 0.008:
                 spans[i][1] -= ov
-                exact_ov[i] = (ov, orig_spans[i][1], base[i + 1][0])
+                exact_ov[i] = (ov, orig_spans[i][1], base[i + 1][0], use_curve)
                 s["audio"] = "exact_crossfade"
             else:
                 seam_fade_s[i] = DEFAULT_HARD_CUT_DECLICK_MS / 1000.0
-                seam_fade_curve[i] = "hsin"
+                seam_fade_curve[i] = eff_curve if eff_curve in AUDIO_CURVES else "hsin"
                 s["audio"] = "declick_crossfade"
+            s["audio_detail"] = {"mode": "auto", "ms": int(round(ov * 1000)) if i in exact_ov else DEFAULT_HARD_CUT_DECLICK_MS, "curve": seam_fade_curve[i] if i not in exact_ov else use_curve, "source": s.get("audio_source", "auto")}
         else:
             ms = dip_ms if dip_ms_explicit else DEFAULT_HARD_CUT_DECLICK_MS
             seam_fade_s[i] = max(0.0, ms / 1000.0)
-            seam_fade_curve[i] = "qsin" if dip_ms_explicit else "hsin"
+            seam_fade_curve[i] = eff_curve if eff_curve in AUDIO_CURVES else ("qsin" if dip_ms_explicit else "hsin")
             s["audio"] = "dip_crossfade" if ms > 0 else "hard_cut"
+            s["audio_detail"] = {"mode": "auto", "ms": ms, "curve": seam_fade_curve[i], "source": s.get("audio_source", "auto")}
 
     if args.mode == "dip" and audio_cf and not any(s["zone"] for s in seams):
         report["note"] = _msg(
@@ -6231,25 +7194,27 @@ def _assemble_segments_and_audio(norm, auds, frames, seams, args, fps, width, he
             curve_in = seam_fade_curve[i - 1] if i > 0 else "qsin"
             curve_out = seam_fade_curve[i] if i < len(norm) - 1 else "qsin"
             if fi > 0.0 or fo > 0.0:
-                use_curve = curve_in if fi >= fo else curve_out
                 for k, (ps, pd, cfi, cfo) in enumerate(dip_segments(start, end, fi, fo)):
                     a = os.path.join(tmp, "aseg_%02d_%d.wav" % (i, k))
-                    fade_audio(auds[i], a, ps, pd, cfi, cfo, curve=use_curve)
+                    seg_curve = curve_in if (cfi > 0 and (cfo == 0 or cfi >= cfo)) else curve_out
+                    fade_audio(auds[i], a, ps, pd, cfi, cfo, curve=seg_curve)
                     asegs.append(a)
             else:
                 a = os.path.join(tmp, "aseg_%02d.wav" % i)
                 trim_audio(auds[i], a, start, length)
                 asegs.append(a)
-        if i < len(norm) - 1 and i in exact_ov:
-            ov, a_end_t, b_start_t = exact_ov[i]
+        if i < len(norm) - 1 and i in comp_ov:
+            asegs.append(comp_ov[i])
+        elif i < len(norm) - 1 and i in exact_ov:
+            ov, a_end_t, b_start_t, ex_curve = exact_ov[i]
             ex_path = os.path.join(tmp, "aexact_%02d.wav" % i)
-            build_exact_overlap_audio(auds[i], a_end_t, auds[i + 1], b_start_t, ov, ex_path)
+            build_exact_overlap_audio(auds[i], a_end_t, auds[i + 1], b_start_t, ov, ex_path, curve=ex_curve)
             asegs.append(ex_path)
         elif i < len(norm) - 1 and seams[i]["zone"]:
             zone_audio = os.path.join(tmp, "azone_%02d.wav" % i)
             z = seams[i]["zone"]
             dur = z / float(fps)
-            if not audio_cf:
+            if seam_audio_off[i]:
                 if seams[i]["action"] == "morph":
                     build_silence_audio(dur, zone_audio)
                     seams[i]["audio"] = "silence"
@@ -6257,18 +7222,25 @@ def _assemble_segments_and_audio(norm, auds, frames, seams, args, fps, width, he
                     build_zone_hardcut_audio(auds, base, i, z, fps, zone_audio)
                     seams[i]["audio"] = "hard_cut"
             elif seams[i]["action"] == "morph":
-                if seams[i].get("audio") == "morph_stretch" and i in morph_stretch:
-                    win_a, win_b, seg_a_end, seg_b_start = morph_stretch[i]
-                    curve = "tri" if seams[i].get("class") == "same_plan" else "qsin"
+                if i in morph_stretch:
+                    win_a, win_b, seg_a_end, seg_b_start, m_curve = morph_stretch[i]
                     build_morph_stretch_audio(
                         auds[i], seg_a_end, auds[i + 1], seg_b_start,
-                        win_a, win_b, dur, zone_audio, curve=curve,
+                        win_a, win_b, dur, zone_audio, curve=m_curve,
                     )
-                elif seams[i].get("audio") == "morph_ambient":
+                    seams[i]["audio"] = "morph_stretch"
+                elif seams[i].get("audio") == "morph_ambient" or dur > MORPH_MICRO_AUDIO_MAX_S:
                     build_morph_bridge_audio(
                         auds, base, i, z, fps, zone_audio,
                         tail_cap=MORPH_AMBIENT_TAIL_MAX_S, warm_lowpass=True,
                     )
+                elif seam_eff_mode[i] == "dip":
+                    z_fd = min(dur / 2.0, max(0.01, (seam_eff_ms[i] or int(round(dur * 500))) / 1000.0))
+                    build_zone_hardcut_audio(auds, base, i, z, fps, zone_audio)
+                    fa_tmp = zone_audio.replace(".wav", "_zdip.wav")
+                    _dip_zone_audio_midpoint(zone_audio, fa_tmp, dur, z_fd, curve=seam_fade_curve[i] or "qsin")
+                    shutil.move(fa_tmp, zone_audio)
+                    seams[i]["audio"] = "dip_fade"
                 else:
                     build_morph_bridge_audio(auds, base, i, z, fps, zone_audio)
                     seams[i]["audio"] = "morph_crossfade"
@@ -6280,12 +7252,22 @@ def _assemble_segments_and_audio(norm, auds, frames, seams, args, fps, width, he
                      "-af", "aresample=%d,aformat=channel_layouts=%s" % (AUDIO_RATE, AUDIO_CHANNELS),
                      "-c:a", "pcm_s16le", zone_audio])
                 seams[i]["audio"] = "vfi_crossfade"
+            elif seam_eff_mode[i] == "dip":
+                z_fd = min(dur / 2.0, max(0.01, (seam_eff_ms[i] or 60) / 1000.0))
+                build_zone_hardcut_audio(auds, base, i, z, fps, zone_audio)
+                fa_tmp = zone_audio.replace(".wav", "_zdip.wav")
+                _dip_zone_audio_midpoint(zone_audio, fa_tmp, dur, z_fd, curve=seam_fade_curve[i] or "qsin")
+                shutil.move(fa_tmp, zone_audio)
+                seams[i]["audio"] = "dip_fade"
             else:
+                z_curve = seam_fade_curve[i] if (seams[i].get("audio_curve") or global_audio_curve) else None
+                z_fdur = (seam_eff_ms[i] / 1000.0) if (seam_eff_ms[i] is not None and seam_eff_ms[i] > 0) else None
                 build_zone_audio(
                     auds, base, i, z, fps, zone_audio,
                     seam_class=seams[i].get("class", "different"),
+                    curve=z_curve, fade_dur=z_fdur,
                 )
-                seams[i]["audio"] = "crossfade_capped" if dur > 0.42 else "crossfade"
+                seams[i]["audio"] = "crossfade_capped" if (z_fdur is None and dur > 0.42) else "crossfade"
             asegs.append(zone_audio)
 
     aud = concat_files(asegs, os.path.join(tmp, "audio.wav"), "audio")
@@ -6452,19 +7434,21 @@ def analyze(args):
 def join(args):
     check_ffmpeg_tools()
     here = os.path.dirname(os.path.abspath(__file__))
+    lang = getattr(args, "lang_resolved", "en")
     paths = collect_clips(args.input_dir, args.input, args.pattern)
     # результат не должен попасть во входные ролики: иначе при следующем прогоне
     # он соберётся в цепочку сам (и поставит лишний стык)
-    try:
-        out_abs = os.path.abspath(args.out)
-        paths = [p for p in paths if os.path.abspath(p) != out_abs]
-    except Exception:
-        pass
+    if getattr(args, "out", None):
+        try:
+            out_abs = os.path.abspath(args.out)
+            paths = [p for p in paths if os.path.abspath(p) != out_abs]
+        except Exception:
+            pass
     if not args.input and not getattr(args, "pattern", None) and len(paths) >= 2:
         scan = detect_filename_order_issues(paths)
         if scan["ambiguous"]:
             paths = resolve_ambiguous_clip_order(
-                paths, scan, args.input_dir, lang=getattr(args, "lang_resolved", "en"),
+                paths, scan, args.input_dir, lang=lang,
             )
     infos = []
     for p in paths:
@@ -6475,10 +7459,25 @@ def join(args):
         infos.append(info)
     if not infos:
         raise SystemExit(_msg("no clips to join", "нечего собирать"))
+
+    is_dialog = bool(getattr(args, "dialog", False)) and not bool(getattr(args, "auto", False))
+    if is_dialog and not getattr(args, "out", None) and not getattr(args, "out_dir", None):
+        chosen_o, _ = _prompt_output_path_or_dir(None, lang=lang, is_dir=False)
+        if chosen_o:
+            args.out = chosen_o
+    args.out = resolve_single_output_path(paths, args, default_name="joined.mp4")
     confirm_overwrite(args.out, overwrite=getattr(args, "overwrite", False))
+
     width, height, fps = prompt_target_format(
-        infos, args, here, lang=getattr(args, "lang_resolved", "en"),
+        infos, args, here, lang=lang,
+        force_dialog=is_dialog,
+        force_auto=bool(getattr(args, "auto", False)),
     )
+    if is_dialog:
+        prompt_join_seam_dialog(args, here, lang=lang)
+        prompt_join_audio_dialog(
+            args, lang=lang, has_morph=(getattr(args, "seam_vfi", "none") != "none"),
+        )
     upscale_mode = getattr(args, "upscale", "cpu")
     if upscale_mode == "seedvr2":
         any_needs_upscale = any(
@@ -6909,7 +7908,13 @@ def join(args):
             if single_smooth_seams is not None:
                 report["seams"] = single_smooth_seams
         elif args.mode == "xfade" and not getattr(args, "interactive", False):
-            tmpout = build_xfade(norm, auds, fps, args.xfade_ms, tmp, audio_crossfade=audio_cf)
+            tmpout = build_xfade(
+                norm, auds, fps, args.xfade_ms, tmp,
+                audio_crossfade=audio_cf,
+                audio_mode=getattr(args, "audio_mode", "auto"),
+                audio_fade_ms=getattr(args, "audio_fade_ms", None),
+                audio_curve=getattr(args, "audio_curve", "qsin"),
+            )
             ensure_parent_dir(args.out)
             final = os.path.abspath(args.out)
             shutil.copyfile(tmpout, final)
@@ -6962,33 +7967,17 @@ def join(args):
             print(_msg("temp directory: %s" % tmp, "временные файлы: %s" % tmp))
 
 
-def smooth(args):
-    """Сглаживает внутренние резкие скачки/склейки внутри ОДНОГО видеоролика."""
-    check_ffmpeg_tools()
-    here = os.path.dirname(os.path.abspath(__file__))
-    if not args.input and args.input_dir == "clips":
-        raise SystemExit(_msg(
-            "smooth requires --input <video.mp4> (or --input-dir with a single clip)",
-            "для режима smooth укажите --input <video.mp4> (или --input-dir с одним роликом)",
-        ))
-    paths = collect_clips(args.input_dir, [args.input] if isinstance(args.input, str) else args.input, args.pattern)
-    if len(paths) != 1:
-        raise SystemExit(_msg(
-            "smooth processes a single video (%d files provided); use 'join' for multiple clips" % len(paths),
-            "режим smooth работает с одним роликом (передано %d); для нескольких используйте 'join'" % len(paths),
-        ))
-    src_path = paths[0]
-    confirm_overwrite(args.out, overwrite=getattr(args, "overwrite", False))
-    ensure_comfy_ready_or_prompt_cpu(args)
-
+def _smooth_one_clip(src_path, out_path, args, here, report_out_path=None):
+    """Выполняет smooth для одного ролика с сохранением его исходного разрешения и FPS."""
+    confirm_overwrite(out_path, overwrite=getattr(args, "overwrite", False))
     info = ffprobe(src_path)
     info["frames"] = count_frames(src_path)
     if info.get("fps"):
         info["duration"] = info["frames"] / info["fps"]
 
-    width = getattr(args, "width", None) or info["width"]
-    height = getattr(args, "height", None) or info["height"]
-    fps = float(args.fps) if getattr(args, "fps", None) else float(info.get("fps") or 24.0)
+    width = int(info.get("width") or 1280)
+    height = int(info.get("height") or 720)
+    fps = float(info.get("fps") or 24.0)
 
     tmp = tempfile.mkdtemp(prefix="smoothclip_")
     report = {
@@ -7004,8 +7993,7 @@ def smooth(args):
         duration = info.get("duration") or 0.0
         src_range = None
         if not args.no_trim_black and src_fps > 0:
-            s0, e0 = black_trim_range(info["path"], info.get("width") or width,
-                                      info.get("height") or height, args.black_thresh,
+            s0, e0 = black_trim_range(info["path"], width, height, args.black_thresh,
                                       frames=info.get("frames"))
             if (s0, e0) != (0, info["frames"]):
                 src_range = (s0, e0)
@@ -7017,13 +8005,9 @@ def smooth(args):
 
         expected = max(1, int(round(duration * fps))) if duration > 0 else None
         nv = os.path.join(tmp, "norm_full.mp4")
-        sm_stats = _clip_fit_stats(info.get("width") or width, info.get("height") or height, width, height)
-        sm_fit = resolve_clip_fit(args.fit, sm_stats, max_stretch=getattr(args, "max_stretch", None))
-        if sm_fit == "outpaint":
-            sm_fit = "pad"
-        normalize_clip(info["path"], nv, width, height, fps, sm_fit,
+        normalize_clip(info["path"], nv, width, height, fps, "pad",
                        frames=expected, interp="dup", src_fps=src_fps, src_range=src_range,
-                       crop_anchor=getattr(args, "crop_anchor", "center"))
+                       crop_anchor="center")
         if expected:
             nv = ensure_frames(nv, expected, fps)
         na = os.path.join(tmp, "aud_full.wav")
@@ -7042,15 +8026,15 @@ def smooth(args):
         nf = count_frames(nv)
         report["clips"].append({
             "name": info["name"], "src_frames": info["frames"], "norm_frames": nf,
-            "fps": fps, "src_size": [info.get("width"), info.get("height")],
+            "fps": fps, "src_size": [width, height],
             "src_fps": info.get("fps"), "has_audio": info["has_audio"],
             "black_trim": list(src_range) if src_range else None,
         })
 
         seams = detect_internal_seams(
-            nv, nf, fps, target_size=(width, height), fit=args.fit,
+            nv, nf, fps, target_size=(width, height), fit="pad",
             clip_name=info["name"], min_gap=getattr(args, "min_gap", None),
-            crop_anchor=getattr(args, "crop_anchor", "center"),
+            crop_anchor="center",
         )
         print(_msg(
             "smooth scan (%s, %d frames, %.3f fps): detected %d internal jump(s)",
@@ -7059,11 +8043,11 @@ def smooth(args):
 
         if not seams:
             report["audio_crossfade"] = not getattr(args, "no_audio_crossfade", False)
-            ensure_parent_dir(args.out)
-            final = mux(nv, na, os.path.abspath(args.out))
+            ensure_parent_dir(out_path)
+            final = mux(nv, na, os.path.abspath(out_path))
             print(_msg(
-                "  no sharp jumps detected — output matches normalized clip.",
-                "  резких скачков не обнаружено — сохранён ролик без пересборки стыков.",
+                "  no sharp jumps detected — output matches original clip.",
+                "  резких скачков не обнаружено — сохранён исходный ролик без пересборки стыков.",
             ))
         else:
             bounds = [0] + [s["frame"] + 1 for s in seams] + [nf]
@@ -7080,114 +8064,143 @@ def smooth(args):
                 sub_f.append(cnt)
             final = _assemble_segments_and_audio(
                 sub_v, sub_a, sub_f, seams, args, fps, width, height, tmp, here, report,
+                out_override=os.path.abspath(out_path),
             )
 
         out_info = ffprobe(final)
         out_info["frames"] = count_frames(final)
         report["output"] = out_info
-        rep_path = resolve_report_path(args.report, out_path=final)
-        if rep_path:
-            ensure_parent_dir(rep_path)
-            with open(rep_path, "w", encoding="utf-8") as f:
+        if report_out_path:
+            ensure_parent_dir(report_out_path)
+            with open(report_out_path, "w", encoding="utf-8") as f:
                 json.dump(report, f, ensure_ascii=False, indent=2, default=json_safe)
-            print(_msg("report: %s" % rep_path, "отчёт: %s" % rep_path))
+            print(_msg("report: %s" % report_out_path, "отчёт: %s" % report_out_path))
         print(_msg("done: %s" % final, "готово: %s" % final))
         print(_msg(
             "  %sx%s, %.3f fps, %d frames, %.2f s",
             "  %sx%s, %.3f fps, %d кадров, %.2f с",
         ) % (out_info.get("width"), out_info.get("height"), out_info.get("fps", 0),
              out_info["frames"], out_info.get("duration", 0)))
-        return final
+        return final, report
     finally:
-        if not args.keep_temp:
+        if not getattr(args, "keep_temp", False):
             shutil.rmtree(tmp, ignore_errors=True)
         else:
             print(_msg("temp directory: %s" % tmp, "временные файлы: %s" % tmp))
 
 
-def upscale(args):
-    """Отдельная команда upscale: повышает разрешение одного видеоролика (SeedVR2 / cpu_cas / cpu)."""
+def smooth(args):
+    """Сглаживает внутренние резкие скачки/склейки в 1 видеоролике или пакетно по папке (без склейки)."""
     check_ffmpeg_tools()
     here = os.path.dirname(os.path.abspath(__file__))
     lang = getattr(args, "lang_resolved", "en")
-    if not args.input and args.input_dir == "clips":
+    if not args.input and args.input_dir == "clips" and not os.path.isdir("clips"):
         raise SystemExit(_msg(
-            "upscale requires --input <video.mp4> (or --input-dir with a single clip)",
-            "для команды upscale укажите --input <video.mp4> (или --input-dir с одним роликом)",
+            "smooth requires --input <video...> or an existing --input-dir",
+            "для режима smooth укажите --input <видео...> или существующую папку --input-dir",
         ))
     paths = collect_clips(args.input_dir, [args.input] if isinstance(args.input, str) else args.input, args.pattern)
-    if len(paths) != 1:
-        raise SystemExit(_msg(
-            "upscale processes a single video (%d files provided); use 'join' for multiple clips" % len(paths),
-            "команда upscale работает с одним роликом (передано %d); для нескольких используйте 'join'" % len(paths),
+
+    is_dialog = bool(getattr(args, "dialog", False)) and not bool(getattr(args, "auto", False))
+    if is_dialog:
+        prompt_smooth_dialog(args, here, lang=lang)
+        if len(paths) == 1 and not getattr(args, "out", None) and not getattr(args, "out_dir", None):
+            chosen_o, _ = _prompt_output_path_or_dir(None, lang=lang, is_dir=False)
+            if chosen_o:
+                args.out = chosen_o
+        elif len(paths) >= 2 and not getattr(args, "out_dir", None):
+            chosen_d, _ = _prompt_output_path_or_dir(None, lang=lang, is_dir=True)
+            if chosen_d:
+                args.out_dir = chosen_d
+
+    ensure_comfy_ready_or_prompt_cpu(args, needs_upscale=False, has_seams=True, needs_interp=False)
+
+    if len(paths) == 1:
+        out_path = resolve_single_output_path(
+            paths, args, default_name="smooth_" + os.path.basename(paths[0]),
+        )
+        args.out = out_path
+        rep_path = resolve_report_path(args.report, out_path=out_path)
+        final, _ = _smooth_one_clip(paths[0], out_path, args, here, report_out_path=rep_path)
+        return final
+
+    out_dir = resolve_batch_output_dir(paths, args)
+    batch_results = []
+    for idx, src_path in enumerate(paths, 1):
+        bname = os.path.basename(src_path)
+        if os.path.abspath(out_dir) == os.path.dirname(os.path.abspath(src_path)):
+            bname = "smooth_" + bname
+        dst = os.path.join(out_dir, bname)
+        print(_msg(
+            "[%d/%d] smooth: %s -> %s" % (idx, len(paths), os.path.basename(src_path), dst),
+            "[%d/%d] smooth: %s -> %s" % (idx, len(paths), os.path.basename(src_path), dst),
         ))
-    src_path = paths[0]
-    confirm_overwrite(args.out, overwrite=getattr(args, "overwrite", False))
+        final, rep = _smooth_one_clip(src_path, dst, args, here, report_out_path=None)
+        batch_results.append({"input": os.path.abspath(src_path), "output": final, "report": rep})
 
-    info = ffprobe(src_path)
-    info["frames"] = count_frames(src_path)
-    if info.get("fps"):
-        info["duration"] = info["frames"] / info["fps"]
-    src_w = info.get("width") or 720
-    src_h = info.get("height") or 1280
-    src_fps = float(info.get("fps") or 24.0)
-    fps = float(args.fps) if getattr(args, "fps", None) else src_fps
+    rep_path = resolve_report_path(args.report, out_path=os.path.join(out_dir, "smooth_batch.mp4"))
+    if rep_path:
+        ensure_parent_dir(rep_path)
+        with open(rep_path, "w", encoding="utf-8") as f:
+            json.dump({"smooth": True, "batch": True, "out_dir": out_dir, "items": batch_results},
+                      f, ensure_ascii=False, indent=2, default=json_safe)
+        print(_msg("batch report: %s" % rep_path, "пакетный отчёт: %s" % rep_path))
+    return batch_results
 
-    def_w, def_h = _default_upscale_size(src_w, src_h)
+
+def _upscale_target_for_clip(src_w, src_h, args):
     w_in = getattr(args, "width", None)
     h_in = getattr(args, "height", None)
     if w_in and h_in:
-        width = max(16, (int(w_in) // 2) * 2)
-        height = max(16, (int(h_in) // 2) * 2)
-    elif w_in:
-        width = max(16, (int(w_in) // 2) * 2)
-        height = max(16, int(round(src_h * (width / float(src_w)) / 2.0)) * 2)
-    elif h_in:
-        height = max(16, (int(h_in) // 2) * 2)
-        width = max(16, int(round(src_w * (height / float(src_h)) / 2.0)) * 2)
-    elif getattr(args, "overwrite", False) or not sys.stdin.isatty():
-        width, height = def_w, def_h
-    else:
-        cand_1080 = _default_upscale_size(min(src_w, 720), min(src_h, 1280)) if min(src_w, src_h) < 1080 else (def_w, def_h)
-        s1440 = 1440.0 / float(min(src_w, src_h))
-        cand_1440 = (max(16, int(round(src_w * s1440 / 2.0)) * 2), max(16, int(round(src_h * s1440 / 2.0)) * 2))
-        cand_2x = (max(16, int(round(src_w * 2.0 / 2.0)) * 2), max(16, int(round(src_h * 2.0 / 2.0)) * 2))
-        print(_tr(
-            lang,
-            "Source video: %s (%dx%d, %.3f fps, %d frames) -> choose target resolution:"
-            % (info["name"], src_w, src_h, src_fps, info["frames"]),
-            "Исходный ролик: %s (%dx%d, %.3f fps, %d кадров) -> выберите целевое разрешение:"
-            % (info["name"], src_w, src_h, src_fps, info["frames"]),
-        ))
-        print("  1) %dx%d (%s)" % (cand_1080[0], cand_1080[1], _tr(lang, "default", "по умолч.")))
-        print("  2) %dx%d (1440p)" % cand_1440)
-        print("  3) %dx%d (2x)" % cand_2x)
-        while True:
-            try:
-                raw = input(_tr(lang, "Target WxH [1..3 or WxH, Enter=1]: ", "Целевой WxH [1..3 или WxH, Enter=1]: ")).strip()
-            except EOFError:
-                width, height = cand_1080
-                break
-            except KeyboardInterrupt:
-                raise SystemExit(_tr(lang, "Aborted by user", "Прервано пользователем"))
-            if raw in ("", "1"):
-                width, height = cand_1080
-                break
-            if raw == "2":
-                width, height = cand_1440
-                break
-            if raw == "3":
-                width, height = cand_2x
-                break
-            parsed = _parse_wh_text(raw)
-            if parsed:
-                width, height, _ = parsed
-                break
-            print(_tr(lang, "  Enter 1..3 or WxH (e.g. 1080x1920).", "  Введите 1..3 или WxH (напр. 1080x1920)."))
+        return max(16, (int(w_in) // 2) * 2), max(16, (int(h_in) // 2) * 2)
+    if w_in:
+        tw = max(16, (int(w_in) // 2) * 2)
+        th = max(16, int(round(src_h * (tw / float(max(1, src_w))) / 2.0)) * 2)
+        return tw, th
+    if h_in:
+        th = max(16, (int(h_in) // 2) * 2)
+        tw = max(16, int(round(src_w * (th / float(max(1, src_h))) / 2.0)) * 2)
+        return tw, th
+    return _default_upscale_size(src_w, src_h)
 
-    ensure_comfy_ready_or_prompt_cpu(args, needs_upscale=True)
+
+def _upscale_one_clip(info, out_path, args, here, cache_dir, report_out_path=None):
+    """Масштабирует/меняет разрешение ОДНОГО ролика с сохранением его исходного FPS."""
+    confirm_overwrite(out_path, overwrite=getattr(args, "overwrite", False))
+    src_path = info["path"]
+    src_w = info.get("width") or 720
+    src_h = info.get("height") or 1280
+    src_fps = float(info.get("fps") or 24.0)
+    fps = src_fps
+    width, height = _upscale_target_for_clip(src_w, src_h, args)
     upscale_mode = getattr(args, "upscale", "seedvr2")
+    if upscale_mode == "seedvr2" and src_w >= width and src_h >= height:
+        upscale_mode = "cpu"
     crop_anchor = getattr(args, "crop_anchor", "center")
+
+    if (src_w, src_h) == (width, height):
+        ensure_parent_dir(out_path)
+        final = os.path.abspath(out_path)
+        if os.path.abspath(src_path) != final:
+            shutil.copyfile(src_path, final)
+        print(_msg(
+            "upscale %s: already %dx%d — copied without re-encoding" % (info["name"], width, height),
+            "апскейл %s: уже %dx%d — скопирован без перекодирования" % (info["name"], width, height),
+        ))
+        out_info = ffprobe(final)
+        out_info["frames"] = count_frames(final)
+        report = {
+            "upscale": True, "skipped": True,
+            "source": {"name": info["name"], "width": src_w, "height": src_h, "fps": src_fps, "frames": info["frames"]},
+            "target": {"width": width, "height": height, "fps": fps, "fit": args.fit, "upscale": upscale_mode, "rcas": 0.0},
+            "output": out_info,
+        }
+        if report_out_path:
+            ensure_parent_dir(report_out_path)
+            with open(report_out_path, "w", encoding="utf-8") as f:
+                json.dump(report, f, ensure_ascii=False, indent=2, default=json_safe)
+        return final, report
+
     fit_stats = _clip_fit_stats(src_w, src_h, width, height)
     eff_fit = resolve_clip_fit(args.fit, fit_stats, max_stretch=getattr(args, "max_stretch", None))
     if eff_fit == "outpaint" and fit_stats["pad_gap"] < 2:
@@ -7196,14 +8209,12 @@ def upscale(args):
     wf_upscale = getattr(args, "upscale_workflow", None) or os.path.join(
         here, "seedvr2_upscale_offload_api.json"
     )
-
     tmp = tempfile.mkdtemp(prefix="upscaleclip_")
-    cache_dir = resolve_cache_dir(args)
     try:
         src_range = None
         duration = info.get("duration") or 0.0
         if not args.no_trim_black and src_fps > 0:
-            s0, e0 = black_trim_range(info["path"], src_w, src_h, args.black_thresh, frames=info.get("frames"))
+            s0, e0 = black_trim_range(src_path, src_w, src_h, args.black_thresh, frames=info.get("frames"))
             if (s0, e0) != (0, info["frames"]):
                 src_range = (s0, e0)
                 duration = (e0 - s0) / src_fps
@@ -7213,177 +8224,563 @@ def upscale(args):
                 ) % (info["name"], s0, info["frames"] - e0))
 
         rcas_val = resolve_rcas_strength(
-            getattr(args, "rcas", "auto"), info["path"],
+            getattr(args, "rcas", "auto"), src_path,
             src_w, src_h, width, height,
             backend=upscale_mode, src_range=src_range,
         )
         print(_msg(
-            "upscale %s: %dx%d -> %dx%d | mode=%s | rcas=%.2f | fit=%s",
-            "апскейл %s: %dx%d -> %dx%d | режим=%s | rcas=%.2f | вписывание=%s",
-        ) % (info["name"], src_w, src_h, width, height, upscale_mode, rcas_val, eff_fit))
+            "upscale %s: %dx%d -> %dx%d (keep %.3f fps) | mode=%s | rcas=%.2f | fit=%s",
+            "апскейл %s: %dx%d -> %dx%d (FPS %.3f сохранён) | режим=%s | rcas=%.2f | вписывание=%s",
+        ) % (info["name"], src_w, src_h, width, height, src_fps, upscale_mode, rcas_val, eff_fit))
 
-        up_fps = src_fps
         up_vid, up_w, up_h = run_upscale_clip(
             args.comfy_url, upscale_mode, wf_upscale, args.comfy_input,
-            info["path"], width, height, src_w, src_h, up_fps, tmp,
+            src_path, width, height, src_w, src_h, fps, tmp,
             fit=eff_fit, crop_anchor=crop_anchor, rcas_strength=rcas_val,
             src_range=src_range, keep_temp=getattr(args, "keep_temp", False),
             cache_dir=cache_dir,
         )
 
         norm_vid = up_vid
-        need_fps_conv = abs(fps - up_fps) > 0.01
-        if (up_w, up_h) != (width, height) or need_fps_conv:
-            if eff_fit == "outpaint" and (up_w, up_h) != (width, height):
+        if (up_w, up_h) != (width, height):
+            if eff_fit == "outpaint":
                 wf_op = getattr(args, "outpaint_workflow", None) or os.path.join(here, "propainter_outpaint_offload_api.json")
                 if not os.path.exists(wf_op):
                     wf_op = os.path.join(here, "fit_outpaint_api.json")
                 norm_vid = run_propainter_outpaint(
                     args.comfy_url, wf_op, args.comfy_input, up_vid,
-                    width, height, up_w, up_h, up_fps, tmp,
+                    width, height, up_w, up_h, fps, tmp,
                     keep_temp=getattr(args, "keep_temp", False), cache_dir=cache_dir,
                 )
-                if need_fps_conv:
-                    norm_fps = os.path.join(tmp, "upscale_fps.mp4")
-                    normalize_clip(norm_vid, norm_fps, width, height, fps, "pad", src_fps=up_fps, crop_anchor=crop_anchor)
-                    norm_vid = norm_fps
             else:
                 norm_vid = os.path.join(tmp, "upscale_fit.mp4")
-                normalize_clip(up_vid, norm_vid, width, height, fps, eff_fit, src_fps=up_fps, crop_anchor=crop_anchor)
+                normalize_clip(up_vid, norm_vid, width, height, fps, eff_fit, src_fps=fps, crop_anchor=crop_anchor)
 
         na = os.path.join(tmp, "upscale_aud.wav")
         if src_range:
             na_full = os.path.join(tmp, "upscale_aud_raw.wav")
-            extract_audio(info["path"], na_full, info.get("duration"))
+            extract_audio(src_path, na_full, info.get("duration"))
             trim_audio(na_full, na, src_range[0] / src_fps, duration)
         else:
-            extract_audio(info["path"], na, info.get("duration"))
+            extract_audio(src_path, na, info.get("duration"))
 
-        ensure_parent_dir(args.out)
-        final = mux(norm_vid, na, os.path.abspath(args.out))
+        ensure_parent_dir(out_path)
+        final = mux(norm_vid, na, os.path.abspath(out_path))
         out_info = ffprobe(final)
         out_info["frames"] = count_frames(final)
 
         report = {
-            "upscale": True,
+            "upscale": True, "skipped": False,
             "source": {"name": info["name"], "width": src_w, "height": src_h, "fps": src_fps, "frames": info["frames"]},
             "target": {"width": width, "height": height, "fps": fps, "fit": eff_fit, "upscale": upscale_mode, "rcas": rcas_val},
             "output": out_info,
         }
-        rep_path = resolve_report_path(args.report, out_path=final)
-        if rep_path:
-            ensure_parent_dir(rep_path)
-            with open(rep_path, "w", encoding="utf-8") as f:
+        if report_out_path:
+            ensure_parent_dir(report_out_path)
+            with open(report_out_path, "w", encoding="utf-8") as f:
                 json.dump(report, f, ensure_ascii=False, indent=2, default=json_safe)
-            print(_msg("report: %s" % rep_path, "отчёт: %s" % rep_path))
+            print(_msg("report: %s" % report_out_path, "отчёт: %s" % report_out_path))
         print(_msg("done: %s" % final, "готово: %s" % final))
         print(_msg(
             "  %sx%s, %.3f fps, %d frames, %.2f s",
             "  %sx%s, %.3f fps, %d кадров, %.2f с",
         ) % (out_info.get("width"), out_info.get("height"), out_info.get("fps", 0),
              out_info["frames"], out_info.get("duration", 0)))
-        return final
+        return final, report
     finally:
-        if not args.keep_temp:
+        if not getattr(args, "keep_temp", False):
             shutil.rmtree(tmp, ignore_errors=True)
         else:
             print(_msg("temp directory: %s" % tmp, "временные файлы: %s" % tmp))
 
 
+def upscale(args):
+    """Отдельная команда upscale: меняет разрешение 1 ролика или папки (сохраняя FPS каждого ролика)."""
+    check_ffmpeg_tools()
+    here = os.path.dirname(os.path.abspath(__file__))
+    lang = getattr(args, "lang_resolved", "en")
+    if not args.input and args.input_dir == "clips" and not os.path.isdir("clips"):
+        raise SystemExit(_msg(
+            "upscale requires --input <video...> or an existing --input-dir",
+            "для команды upscale укажите --input <видео...> или существующую папку --input-dir",
+        ))
+    paths = collect_clips(args.input_dir, [args.input] if isinstance(args.input, str) else args.input, args.pattern)
+    infos = []
+    for p in paths:
+        info = ffprobe(p)
+        info["frames"] = count_frames(p)
+        if info.get("fps"):
+            info["duration"] = info["frames"] / info["fps"]
+        infos.append(info)
+
+    is_dialog = bool(getattr(args, "dialog", False)) and not bool(getattr(args, "auto", False))
+    if is_dialog:
+        prompt_upscale_dialog(infos, args, here, lang=lang)
+        if len(infos) == 1 and not getattr(args, "out", None) and not getattr(args, "out_dir", None):
+            chosen_o, _ = _prompt_output_path_or_dir(None, lang=lang, is_dir=False)
+            if chosen_o:
+                args.out = chosen_o
+        elif len(infos) >= 2 and not getattr(args, "out_dir", None):
+            chosen_d, _ = _prompt_output_path_or_dir(None, lang=lang, is_dir=True)
+            if chosen_d:
+                args.out_dir = chosen_d
+
+    any_needs_upscale = any(
+        ((i.get("width") or 720) < _upscale_target_for_clip(i.get("width") or 720, i.get("height") or 1280, args)[0]
+         or (i.get("height") or 1280) < _upscale_target_for_clip(i.get("width") or 720, i.get("height") or 1280, args)[1])
+        for i in infos
+    )
+    ensure_comfy_ready_or_prompt_cpu(args, needs_upscale=any_needs_upscale, has_seams=False, needs_interp=False)
+
+    if len(infos) == 1:
+        out_path = resolve_single_output_path(
+            paths, args, default_name="upscale_" + os.path.basename(paths[0]),
+        )
+        args.out = out_path
+        cache_dir = resolve_cache_dir(args)
+        rep_path = resolve_report_path(args.report, out_path=out_path)
+        final, _ = _upscale_one_clip(infos[0], out_path, args, here, cache_dir, report_out_path=rep_path)
+        return final
+
+    out_dir = resolve_batch_output_dir(paths, args)
+    args.out = os.path.join(out_dir, "upscale_batch.mp4")
+    cache_dir = resolve_cache_dir(args)
+    batch_results = []
+    for idx, info in enumerate(infos, 1):
+        bname = os.path.basename(info["path"])
+        if os.path.abspath(out_dir) == os.path.dirname(os.path.abspath(info["path"])):
+            bname = "upscale_" + bname
+        dst = os.path.join(out_dir, bname)
+        print(_msg(
+            "[%d/%d] upscale: %s -> %s" % (idx, len(infos), info["name"], dst),
+            "[%d/%d] upscale: %s -> %s" % (idx, len(infos), info["name"], dst),
+        ))
+        final, rep = _upscale_one_clip(info, dst, args, here, cache_dir, report_out_path=None)
+        batch_results.append({"input": os.path.abspath(info["path"]), "output": final, "report": rep})
+
+    rep_path = resolve_report_path(args.report, out_path=os.path.join(out_dir, "upscale_batch.mp4"))
+    if rep_path:
+        ensure_parent_dir(rep_path)
+        with open(rep_path, "w", encoding="utf-8") as f:
+            json.dump({"upscale": True, "batch": True, "out_dir": out_dir, "items": batch_results},
+                      f, ensure_ascii=False, indent=2, default=json_safe)
+        print(_msg("batch report: %s" % rep_path, "пакетный отчёт: %s" % rep_path))
+    return batch_results
+
+
+def _fps_one_clip(info, target_fps, out_path, args, here, cache_dir, report_out_path=None):
+    """Меняет FPS ОДНОГО ролика, строго сохраняя его исходное разрешение."""
+    confirm_overwrite(out_path, overwrite=getattr(args, "overwrite", False))
+    src_path = info["path"]
+    width = int(info.get("width") or 720)
+    height = int(info.get("height") or 1280)
+    src_fps = float(info.get("fps") or 24.0)
+    interp_mode = getattr(args, "interp", "rife") or "rife"
+
+    if abs(src_fps - target_fps) <= 0.01:
+        ensure_parent_dir(out_path)
+        final = os.path.abspath(out_path)
+        if os.path.abspath(src_path) != final:
+            shutil.copyfile(src_path, final)
+        print(_msg(
+            "fps %s: already %.3f fps — copied without re-encoding" % (info["name"], src_fps),
+            "fps %s: уже %.3f fps — скопирован без перекодирования" % (info["name"], src_fps),
+        ))
+        out_info = ffprobe(final)
+        out_info["frames"] = count_frames(final)
+        report = {
+            "fps": True, "skipped": True,
+            "source": {"name": info["name"], "width": width, "height": height, "fps": src_fps, "frames": info["frames"]},
+            "target": {"width": width, "height": height, "fps": target_fps, "interp": interp_mode},
+            "output": out_info,
+        }
+        if report_out_path:
+            ensure_parent_dir(report_out_path)
+            with open(report_out_path, "w", encoding="utf-8") as f:
+                json.dump(report, f, ensure_ascii=False, indent=2, default=json_safe)
+        return final, report
+
+    tmp = tempfile.mkdtemp(prefix="fpsclip_")
+    try:
+        src_range = None
+        duration = info.get("duration") or 0.0
+        if not args.no_trim_black and src_fps > 0:
+            s0, e0 = black_trim_range(src_path, width, height, args.black_thresh, frames=info.get("frames"))
+            if (s0, e0) != (0, info["frames"]):
+                src_range = (s0, e0)
+                duration = (e0 - s0) / src_fps
+                print(_msg(
+                    "  %s: black padding - trimmed %d frames at start, %d at end",
+                    "  %s: чёрный padding - обрезано %d кадров в начале и %d в конце",
+                ) % (info["name"], s0, info["frames"] - e0))
+
+        expected = max(1, int(round(duration * target_fps))) if duration > 0 else None
+        nv = os.path.join(tmp, "fps_vid.mp4")
+
+        if target_fps > src_fps + 0.01 and interp_mode in ("rife", "film"):
+            mult = max(2, int(math.ceil(target_fps / src_fps - 1e-6)))
+            wf_fps = getattr(args, "fps_workflow", None) or os.path.join(
+                here, "film_fps_api.json" if interp_mode == "film" else "rife_fps_api.json"
+            )
+            chunk_frames = (
+                getattr(args, "rife_chunk", 48)
+                if (interp_mode != "film" or getattr(args, "_rife_chunk_explicit", False))
+                else min(getattr(args, "rife_chunk", 48), 32)
+            )
+            src_for_fps = src_path
+            if src_range:
+                src_for_fps = os.path.join(tmp, "fps_trimmed.mp4")
+                normalize_clip(src_path, src_for_fps, width, height, src_fps, "pad",
+                               frames=(src_range[1] - src_range[0]), interp="dup",
+                               src_fps=src_fps, src_range=src_range, crop_anchor="center")
+            method_tag = "%s(%dx,chunk=%d)" % (interp_mode, mult, chunk_frames)
+            print(_msg(
+                "fps %s (%dx%d kept): %.3f -> %.3f fps (%s)" % (info["name"], width, height, src_fps, target_fps, method_tag),
+                "fps %s (%dx%d сохранён): %.3f -> %.3f fps (%s)" % (info["name"], width, height, src_fps, target_fps, method_tag),
+            ))
+            rife_raw = run_rife_interpolation(
+                args.comfy_url, wf_fps, args.comfy_input,
+                src_for_fps, src_fps, mult, chunk_frames, tmp,
+                keep_temp=getattr(args, "keep_temp", False),
+                backend=interp_mode, cache_dir=cache_dir,
+            )
+            rife_nf = count_frames(rife_raw)
+            actual_rife_fps = src_fps * mult
+            if abs(actual_rife_fps - target_fps) > 0.05 or (expected and rife_nf != expected):
+                normalize_clip(rife_raw, nv, width, height, target_fps, "pad",
+                               frames=expected, interp="dup", src_fps=actual_rife_fps, crop_anchor="center")
+                if expected:
+                    nv = ensure_frames(nv, expected, target_fps)
+            else:
+                nv = rife_raw
+        else:
+            use_interp = interp_mode if target_fps > src_fps + 0.01 else "dup"
+            method_tag = use_interp if target_fps > src_fps + 0.01 else "drop"
+            print(_msg(
+                "fps %s (%dx%d kept): %.3f -> %.3f fps (%s)" % (info["name"], width, height, src_fps, target_fps, method_tag),
+                "fps %s (%dx%d сохранён): %.3f -> %.3f fps (%s)" % (info["name"], width, height, src_fps, target_fps, method_tag),
+            ))
+            normalize_clip(src_path, nv, width, height, target_fps, "pad",
+                           frames=expected, interp=use_interp, src_fps=src_fps,
+                           src_range=src_range, crop_anchor="center")
+            if expected:
+                nv = ensure_frames(nv, expected, target_fps)
+
+        na = os.path.join(tmp, "fps_aud.wav")
+        if src_range:
+            na_full = os.path.join(tmp, "fps_aud_raw.wav")
+            extract_audio(src_path, na_full, info.get("duration"))
+            trim_audio(na_full, na, src_range[0] / src_fps, duration)
+        else:
+            extract_audio(src_path, na, info.get("duration"))
+
+        ensure_parent_dir(out_path)
+        final = mux(nv, na, os.path.abspath(out_path))
+        out_info = ffprobe(final)
+        out_info["frames"] = count_frames(final)
+
+        report = {
+            "fps": True, "skipped": False,
+            "source": {"name": info["name"], "width": width, "height": height, "fps": src_fps, "frames": info["frames"]},
+            "target": {"width": width, "height": height, "fps": target_fps, "interp": interp_mode, "method": method_tag},
+            "output": out_info,
+        }
+        if report_out_path:
+            ensure_parent_dir(report_out_path)
+            with open(report_out_path, "w", encoding="utf-8") as f:
+                json.dump(report, f, ensure_ascii=False, indent=2, default=json_safe)
+            print(_msg("report: %s" % report_out_path, "отчёт: %s" % report_out_path))
+        print(_msg("done: %s" % final, "готово: %s" % final))
+        print(_msg(
+            "  %sx%s, %.3f fps, %d frames, %.2f s",
+            "  %sx%s, %.3f fps, %d кадров, %.2f с",
+        ) % (out_info.get("width"), out_info.get("height"), out_info.get("fps", 0),
+             out_info["frames"], out_info.get("duration", 0)))
+        return final, report
+    finally:
+        if not getattr(args, "keep_temp", False):
+            shutil.rmtree(tmp, ignore_errors=True)
+        else:
+            print(_msg("temp directory: %s" % tmp, "временные файлы: %s" % tmp))
+
+
+def fps(args):
+    """Отдельная команда fps: меняет частоту кадров 1 ролика или папки (сохраняя разрешение каждого ролика)."""
+    check_ffmpeg_tools()
+    here = os.path.dirname(os.path.abspath(__file__))
+    lang = getattr(args, "lang_resolved", "en")
+    if not args.input and args.input_dir == "clips" and not os.path.isdir("clips"):
+        raise SystemExit(_msg(
+            "fps requires --input <video...> or an existing --input-dir",
+            "для команды fps укажите --input <видео...> или существующую папку --input-dir",
+        ))
+    paths = collect_clips(args.input_dir, [args.input] if isinstance(args.input, str) else args.input, args.pattern)
+    infos = []
+    for p in paths:
+        info = ffprobe(p)
+        info["frames"] = count_frames(p)
+        if info.get("fps"):
+            info["duration"] = info["frames"] / info["fps"]
+        infos.append(info)
+
+    is_dialog = bool(getattr(args, "dialog", False)) and not bool(getattr(args, "auto", False))
+    if is_dialog:
+        prompt_fps_dialog(infos, args, here, lang=lang)
+        if len(infos) == 1 and not getattr(args, "out", None) and not getattr(args, "out_dir", None):
+            chosen_o, _ = _prompt_output_path_or_dir(None, lang=lang, is_dir=False)
+            if chosen_o:
+                args.out = chosen_o
+        elif len(infos) >= 2 and not getattr(args, "out_dir", None):
+            chosen_d, _ = _prompt_output_path_or_dir(None, lang=lang, is_dir=True)
+            if chosen_d:
+                args.out_dir = chosen_d
+
+    if getattr(args, "fps", None) is None:
+        max_f = max(float(i.get("fps") or 24.0) for i in infos)
+        target_fps = 48.0 if max_f < 47.0 else 60.0
+    else:
+        target_fps = float(args.fps)
+
+    any_needs_interp = any(target_fps > float(i.get("fps") or 24.0) + 0.01 for i in infos)
+    ensure_comfy_ready_or_prompt_cpu(args, needs_upscale=False, has_seams=False, needs_interp=any_needs_interp)
+
+    if len(infos) == 1:
+        out_path = resolve_single_output_path(
+            paths, args, default_name="fps_%s_%s" % (_format_fps_token(target_fps), os.path.basename(paths[0])),
+        )
+        args.out = out_path
+        cache_dir = resolve_cache_dir(args)
+        rep_path = resolve_report_path(args.report, out_path=out_path)
+        final, _ = _fps_one_clip(infos[0], target_fps, out_path, args, here, cache_dir, report_out_path=rep_path)
+        return final
+
+    out_dir = resolve_batch_output_dir(paths, args)
+    args.out = os.path.join(out_dir, "fps_batch.mp4")
+    cache_dir = resolve_cache_dir(args)
+    batch_results = []
+    for idx, info in enumerate(infos, 1):
+        bname = os.path.basename(info["path"])
+        if os.path.abspath(out_dir) == os.path.dirname(os.path.abspath(info["path"])):
+            bname = ("fps%s_" % _format_fps_token(target_fps)) + bname
+        dst = os.path.join(out_dir, bname)
+        print(_msg(
+            "[%d/%d] fps: %s -> %s" % (idx, len(infos), info["name"], dst),
+            "[%d/%d] fps: %s -> %s" % (idx, len(infos), info["name"], dst),
+        ))
+        final, rep = _fps_one_clip(info, target_fps, dst, args, here, cache_dir, report_out_path=None)
+        batch_results.append({"input": os.path.abspath(info["path"]), "output": final, "report": rep})
+
+    rep_path = resolve_report_path(args.report, out_path=os.path.join(out_dir, "fps_batch.mp4"))
+    if rep_path:
+        ensure_parent_dir(rep_path)
+        with open(rep_path, "w", encoding="utf-8") as f:
+            json.dump({"fps": True, "batch": True, "out_dir": out_dir, "target_fps": target_fps, "items": batch_results},
+                      f, ensure_ascii=False, indent=2, default=json_safe)
+        print(_msg("batch report: %s" % rep_path, "пакетный отчёт: %s" % rep_path))
+    return batch_results
+
+
+def _prompt_no_mode_action_dialog(raw_argv, lang="en"):
+    """Диалог выбора действия, когда подкоманда (smooth/upscale/fps/join/analyze) не указана."""
+    pre = argparse.ArgumentParser(add_help=False)
+    pre.add_argument("--lang", default="auto")
+    pre.add_argument("--input-dir", default="clips")
+    pre.add_argument("--input", nargs="+", default=None)
+    pre.add_argument("--pattern", default=None)
+    ns, _ = pre.parse_known_args(raw_argv)
+
+    inp_files = [ns.input] if isinstance(ns.input, str) else ns.input
+    paths = collect_clips(ns.input_dir, inp_files, ns.pattern)
+    has_mode_flags = any(
+        a in ("--auto", "--dialog", "--manual", "-i", "--interactive")
+        or a == "--mode" or a.startswith("--mode=")
+        for a in raw_argv
+    )
+
+    print("")
+    if len(paths) == 1:
+        inf = ffprobe(paths[0])
+        w0, h0 = inf.get("width") or "?", inf.get("height") or "?"
+        f0 = _format_fps_token(inf.get("fps") or 0) if inf.get("fps") else "?"
+        print(_tr(
+            lang,
+            "Single input clip: %s (%sx%s, %s fps)" % (os.path.basename(paths[0]), w0, h0, f0),
+            "Входной ролик (1 шт.): %s (%sx%s, %s fps)" % (os.path.basename(paths[0]), w0, h0, f0),
+        ))
+        print(_tr(lang, "1. SINGLE VIDEO PROCESSING (exclusive mode):",
+                  "1. ОБРАБОТКА ОДНОГО ВИДЕО (выбор одного режима):"))
+        print(_tr(lang, "  1) smooth   - Smooth internal jump cuts (keeps resolution & FPS)",
+                  "  1) smooth   - сгладить внутренние резкие скачки (без смены размера и FPS)"))
+        print(_tr(lang, "  2) upscale  - Change resolution (SeedVR2 / cpu_cas / cpu, keeps FPS)",
+                  "  2) upscale  - изменить разрешение (SeedVR2 / cpu_cas / cpu, FPS не меняется)"))
+        print(_tr(lang, "  3) fps      - Change FPS (RIFE / FILM / minterpolate / dup, keeps size)",
+                  "  3) fps      - изменить FPS (RIFE / FILM / minterpolate / dup, размер не меняется)"))
+        while True:
+            try:
+                raw = input(_tr(lang, "Choose action [1..3 or name, Enter=1]: ",
+                                 "Выберите действие [1..3 или имя, Enter=1]: ")).strip().lower()
+            except EOFError:
+                print(_tr(lang, "  (EOF: defaulting to smooth)", "  (EOF: по умолчанию smooth)"))
+                raw = "smooth"
+                break
+            except KeyboardInterrupt:
+                raise SystemExit(_tr(lang, "Aborted by user", "Прервано пользователем"))
+            if raw in ("", "1", "smooth"):
+                raw = "smooth"; break
+            if raw in ("2", "upscale"):
+                raw = "upscale"; break
+            if raw in ("3", "fps"):
+                raw = "fps"; break
+            print(_tr(lang, "  Enter 1 (smooth), 2 (upscale), or 3 (fps).",
+                      "  Введите 1 (smooth), 2 (upscale) или 3 (fps)."))
+
+        out_argv = [raw] + list(raw_argv)
+        if not has_mode_flags:
+            out_argv.append("--dialog")
+        return raw, out_argv
+
+    src_label = (
+        ("%d files" % len(paths)) if inp_files else ns.input_dir
+    )
+    print(_tr(
+        lang,
+        "Found %d clips (%s):" % (len(paths), src_label),
+        "Найдено роликов: %d (%s):" % (len(paths), src_label),
+    ))
+    print(_tr(lang, "1. JOIN MULTIPLE VIDEOS INTO ONE FILE:",
+              "1. СКЛЕЙКА НЕСКОЛЬКИХ ВИДЕО В ОДИН ФАЙЛ:"))
+    print(_tr(lang, "  1) join (dialog) - Join clips with interactive format, seam & Audio setup",
+              "  1) join (dialog) - склеить ролики с настройкой формата, стыков и Audio"))
+    print(_tr(lang, "  2) join (manual) - Join clips choosing unique video & audio for EVERY seam",
+              "  2) join (manual) - склеить с ручным выбором видео и звука на КАЖДОМ стыке"))
+    print(_tr(lang, "  3) join (auto)   - Join clips automatically without parameter dialog",
+              "  3) join (auto)   - автоматическая склейка без диалогов"))
+    print(_tr(lang, "  4) analyze       - Inspect clips and seam plan without encoding",
+              "  4) analyze       - анализ роликов и предпросмотр плана стыков"))
+    print(_tr(lang, "2. BATCH FOLDER PROCESSING (without joining -> saves to join_video_<N> / --out-dir):",
+              "2. ПАКЕТНАЯ ОБРАБОТКА ПАПКИ (без склейки -> в join_video_<N> или --out-dir):"))
+    print(_tr(lang, "  5) smooth        - Smooth internal jumps inside each clip",
+              "  5) smooth        - сгладить внутренние скачки в каждом ролике"))
+    print(_tr(lang, "  6) upscale       - Change resolution of each clip (keeps each clip's FPS)",
+              "  6) upscale       - изменить разрешение каждого ролика (FPS сохраняется)"))
+    print(_tr(lang, "  7) fps           - Change FPS of each clip (keeps each clip's resolution)",
+              "  7) fps           - изменить FPS каждого ролика (разрешение сохраняется)"))
+
+    picked_cmd = None
+    extra_flag = None
+    while True:
+        try:
+            raw = input(_tr(lang, "Choose action [1..7 or command, Enter=1]: ",
+                             "Выберите действие [1..7 или команду, Enter=1]: ")).strip().lower()
+        except EOFError:
+            print(_tr(lang, "  (EOF: defaulting to join --auto)", "  (EOF: по умолчанию join --auto)"))
+            picked_cmd, extra_flag = "join", "--auto"
+            break
+        except KeyboardInterrupt:
+            raise SystemExit(_tr(lang, "Aborted by user", "Прервано пользователем"))
+        if raw in ("", "1", "join_dialog", "dialog"):
+            picked_cmd, extra_flag = "join", "--dialog"; break
+        if raw in ("2", "manual", "join_manual"):
+            picked_cmd, extra_flag = "join", "--manual"; break
+        if raw in ("3", "auto", "join", "join_auto"):
+            picked_cmd, extra_flag = "join", "--auto"; break
+        if raw in ("4", "analyze"):
+            picked_cmd, extra_flag = "analyze", None; break
+        if raw in ("5", "smooth"):
+            picked_cmd, extra_flag = "smooth", "--dialog"; break
+        if raw in ("6", "upscale"):
+            picked_cmd, extra_flag = "upscale", "--dialog"; break
+        if raw in ("7", "fps"):
+            picked_cmd, extra_flag = "fps", "--dialog"; break
+        print(_tr(lang, "  Enter 1..7 or command name.", "  Введите 1..7 или имя команды."))
+
+    out_argv = [picked_cmd] + list(raw_argv)
+    if extra_flag and not has_mode_flags:
+        out_argv.append(extra_flag)
+    return picked_cmd, out_argv
+
+
 def main(argv=None):
     # konsol Windows s kirillitsej: ne padat na neraspechatyvaemyh simvolah
     for stream in (sys.stdout, sys.stderr):
-        try:
-            stream.reconfigure(encoding="utf-8", errors="replace")
-        except Exception:
-            pass
-    argv = list(sys.argv[1:] if argv is None else argv)
+        if hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(errors="replace")
+            except Exception:
+                pass
+    if argv is None:
+        argv = sys.argv[1:]
+    else:
+        argv = list(argv)
+
     lang = detect_cli_lang(argv)
-    T = lambda en, ru: _tr(lang, en, ru)
+    T = lambda en, ru: ru if lang == "ru" else en
 
     ap = argparse.ArgumentParser(
         description=T(
-            "Smart video joining, internal jump-cut smoothing, and seam diagnostics.\n"
-            "Works in pure CPU mode (FFmpeg) or with ComfyUI AI interpolation (FILM / RIFE).",
-            "Умная склейка цепочки видеороликов, сглаживание скачков внутри одного файла и анализ стыков.\n"
-            "Работает как полностью на CPU (FFmpeg), так и с ИИ-интерполяцией в ComfyUI (FILM / RIFE).",
+            "Smart video joining, batch processing, seam smoothing, resolution scaling, and FPS interpolation",
+            "Умная склейка цепочки видеороликов, пакетная обработка папки, smooth, upscale и FPS",
         ),
         epilog=T(
-            "SUBCOMMANDS (subcommand 'join' is optional):\n"
-            "  join     Join multiple clips into one video (default subcommand)\n"
-            "  smooth   Scan a SINGLE video for internal jump cuts and smooth them\n"
-            "  upscale  Upscale a single video (SeedVR2 offload / CPU+CAS / CPU)\n"
-            "  analyze  Inspect clips / seams and print a transition plan without encoding\n\n"
-            "JOIN MODES (--mode):\n"
-            "  auto (default)  Per-seam analysis: removes duplicate frame, hard-cuts steady continuation,\n"
-            "                  applies adaptive mini-morph (M=3..6) on same-scene jumps, or morph bridge\n"
-            "                  on scene cuts (uses static FFmpeg soft_fade when ComfyUI is not enabled)\n"
-            "  manual          Semi-auto review (auto plan + named presets + -/+ length steps)\n                  Same as --mode auto -i; prints FPS-independent --seam-override replay\n"
-            "  exact | cut | xfade | dip   Force a single fixed transition across all seams\n\n"
-            "KEY OPTIONS (run '<subcommand> --help' for the full flag list):\n"
-            "  --input-dir DIR | --input F...  Input folder (default: clips) or explicit clip list\n"
-            "  --out FILE                      Output video path (asks before overwriting unless -y)\n"
-            "  --seam-vfi {none,film,rife}     Seam VFI backend: none (CPU, default), film, or rife\n"
-            "  --seam-mode {auto,morph,crossfade}  Bridge type (morph inserts Z=M-1 frames, 0 holes)\n"
-            "  --seam-multiplier M             VFI multiplier M (bridge length Z = M - 1 frames)\n"
-            "  --comfy-url URL                 ComfyUI address (or COMFY_URL, default: http://127.0.0.1:8188)\n"
-            "  --comfy-input DIR               Optional local ComfyUI/input folder (else uploads via HTTP)\n"
-            "                                  If ComfyUI is offline, offers CPU mode (with warnings) or quit\n"
-            "  --no-audio-crossfade            Disable default audio crossfade across seams\n"
-            "  --audio-fade-ms MS / --dip-ms   Override audio fade duration on 0-frame seams\n"
-            "  --fps N / --interp {dup,minterpolate,rife,film}  Normalize target FPS\n"
-            "  --width W --height H --fit {pad,crop,blur,outpaint,stretch}  Normalize resolution\n"
-            "  --upscale {cpu,cpu_cas,seedvr2} [--rcas auto|F]    Upscale smaller clips\n"
-            "  --log [FILE]                    Write JSON report (<out>.report.json by default)\n"
-            "  --lang {auto,en,ru}             CLI language (default: auto from terminal locale)\n\n"
+            "1. SINGLE VIDEO & BATCH FOLDER PROCESSING (SUBCOMMANDS without joining, exclusive):\n"
+            "  smooth   Detect and smooth internal sharp jumps in 1 video or every video in a folder\n"
+            "  upscale  Change resolution (SeedVR2 / cpu_cas / cpu) for 1 video or folder (keeps FPS)\n"
+            "  fps      Change FPS (RIFE / FILM / minterpolate / dup) for 1 video or folder (keeps size)\n\n"
+            "2. JOINING MULTIPLE VIDEOS INTO ONE FILE:\n"
+            "  join     Normalize and join multiple clips into one output file\n"
+            "  analyze  Inspect clips, metrics, and seam plan without encoding\n\n"
+            "JOIN MODES & INTERACTION:\n"
+            "  --auto               Automatic execution without parameter dialogs\n"
+            "  --dialog             Auto + convenient dialog (join includes Format, Seams, and Audio sections)\n"
+            "  --mode manual / --manual  Unique manual video + audio choice on EVERY seam pair\n"
+            "  --mode {auto,manual,exact,xfade,cut,dip}  Join strategy (default: auto)\n\n"
+            "OUTPUT FOLDERS & REPLAY:\n"
+            "  --out FILE           Output file (single video / join)\n"
+            "  --out-dir DIR        Output directory for batch processing (if omitted, creates join_video_<N>)\n"
+            "  --audio-mode {auto,crossfade,dip,cut}  Global join audio transition\n"
+            "  --audio-fade-ms MS / --audio-curve {qsin,tri,hsin,exp,log}\n"
+            "  --audio-override SPEC  Per-seam audio: \"1:crossfade@200ms:exp,2:dip@100ms:tri\"\n"
+            "  --log [FILE]         Save JSON report on demand\n"
+            "  --lang {auto,en,ru}  CLI language\n\n"
             "EXAMPLES:\n"
-            "  python3 join_clips.py analyze --input-dir clips\n"
-            "  python3 join_clips.py join --input-dir clips --out final.mp4\n"
-            "  python3 join_clips.py join --input-dir clips --out final.mp4 --seam-vfi film --log -y\n"
-            "  python3 join_clips.py smooth --input video.mp4 --out smooth.mp4 --seam-vfi film --comfy-url http://127.0.0.1:8188\n"
-            "  python3 join_clips.py join --input-dir clips --out final.mp4 --mode manual --log\n\n"
+            "  python3 join_clips.py --input-dir clips                  (opens Action Dialog)\n"
+            "  python3 join_clips.py smooth --input-dir clips --dialog  (batch smooth -> join_video_1/)\n"
+            "  python3 join_clips.py upscale --input-dir clips --width 1080 --height 1920 --auto\n"
+            "  python3 join_clips.py fps --input video.mp4 --fps 48 --interp rife\n"
+            "  python3 join_clips.py join --input-dir clips --dialog   (includes Audio section)\n"
+            "  python3 join_clips.py join --input-dir clips --mode manual\n\n"
             "Detailed subcommand help:\n"
-            "  python3 join_clips.py join --help\n"
-            "  python3 join_clips.py smooth --help\n"
-            "  python3 join_clips.py analyze --help",
+            "  python3 join_clips.py <smooth|upscale|fps|join|analyze> --help",
 
-            "ПОДКОМАНДЫ (слово 'join' можно опускать):\n"
-            "  join     Склейка цепочки видеороликов в один файл (по умолчанию)\n"
-            "  smooth   Поиск и сглаживание резких скачков/склеек внутри ОДНОГО видеофайла\n"
-            "  upscale  Апскейл одного видеоролика (SeedVR2 offload / CPU+CAS / CPU)\n"
-            "  analyze  Анализ роликов (или одного видео) и предпросмотр плана стыков без перекодирования\n\n"
-            "РЕЖИМЫ СБОРКИ (--mode):\n"
-            "  auto (по умолчанию)  Умный разбор каждого стыка: общий кадр удаляется (duplicate),\n"
-            "                       ровный стык режется чисто (hard_cut), скачок на одном плане сглаживается\n"
-            "                       мини-морфом (M=3..6), разные сцены - морф-мостом (или soft_fade на CPU)\n"
-            "  manual               Полуавтомат (авто-план + пресеты + шаги -/+); то же, что --mode auto -i\n                       Печатает FPS-независимую команду повтора --seam-override\n"
-            "  exact | cut | xfade | dip   Фиксированный режим для всех стыков\n\n"
-            "ОСНОВНЫЕ ПАРАМЕТРЫ (полный список флагов: '<подкоманда> --help'):\n"
-            "  --input-dir DIR | --input F...  Папка с роликами (по умолч. clips) или список файлов\n"
-            "  --out FILE                      Итоговый файл (при наличии файла спросит перезапись; -y без запроса)\n"
-            "  --seam-vfi {none,film,rife}     ИИ-интерполятор стыков: none (CPU, по умолч.), film или rife\n"
-            "  --seam-mode {auto,morph,crossfade}  Тип VFI-зоны (morph вставляет мост Z=M-1 без вырезки)\n"
-            "  --seam-multiplier M             Множитель интерполятора M (длина моста Z = M - 1 кадров)\n"
-            "  --comfy-url URL                 Адрес ComfyUI (или COMFY_URL, по умолч. http://127.0.0.1:8188)\n"
-            "  --comfy-input DIR               Опциональная папка ComfyUI/input (иначе загрузка по HTTP)\n"
-            "                                  При недоступном ComfyUI предложит CPU-режим (с предупреждением) или выход\n"
-            "  --no-audio-crossfade            Выключить автоматический Audio Crossfade на стыках\n"
-            "  --audio-fade-ms MS / --dip-ms   Длина аудио-фейда (мс) на прямых стыках\n"
-            "  --fps N / --interp {dup,minterpolate,rife,film}  Приведение разного FPS\n"
-            "  --width W --height H --fit {pad,crop,blur,outpaint,stretch}  Приведение разного разрешения\n"
-            "  --upscale {cpu,cpu_cas,seedvr2} [--rcas auto|F]    Апскейл меньших роликов\n"
-            "  --log [FILE]                    Сохранить JSON-отчёт (<out>.report.json по умолчанию)\n"
-            "  --lang {auto,en,ru}             Язык справки и диалогов (auto - по локали терминала)\n\n"
+            "1. ОДИНОЧНОЕ ВИДЕО И ПАКЕТНАЯ ОБРАБОТКА ПАПКИ (ПОДКОМАНДЫ без склейки):\n"
+            "  smooth   Поиск и сглаживание скачков в 1 ролике или в каждом файле папки\n"
+            "  upscale  Изменение разрешения (SeedVR2 / cpu_cas / cpu) 1 ролика или папки (FPS сохраняется)\n"
+            "  fps      Изменение FPS (RIFE / FILM / minterpolate / dup) 1 ролика или папки (размер сохраняется)\n\n"
+            "2. СКЛЕЙКА НЕСКОЛЬКИХ ВИДЕО В ОДИН ФАЙЛ:\n"
+            "  join     Нормализация и склейка роликов в один итоговый файл\n"
+            "  analyze  Анализ роликов и предпросмотр плана стыков без перекодирования\n\n"
+            "РЕЖИМЫ СБОРКИ И ДИАЛОГИ:\n"
+            "  --auto               Автоматический режим без диалогов параметров\n"
+            "  --dialog             Авто + диалог выбора параметров (в join включает раздел Audio)\n"
+            "  --mode manual / --manual  Уникальная настройка видео и звука для КАЖДОГО стыка\n"
+            "  --mode {auto,manual,exact,xfade,cut,dip}  Стратегия склейки (по умолчанию: auto)\n\n"
+            "ВЫВОД И АУДИО-ПАРАМЕТРЫ:\n"
+            "  --out FILE           Итоговый файл (для 1 ролика или join)\n"
+            "  --out-dir DIR        Папка вывода при пакетной обработке (по умолч. создаёт join_video_<N>)\n"
+            "  --audio-mode {auto,crossfade,dip,cut}  Режим склейки звука\n"
+            "  --audio-fade-ms MS / --audio-curve {qsin,tri,hsin,exp,log}\n"
+            "  --audio-override SPEC  Звук по стыкам: \"1:crossfade@200ms:exp,2:dip@100ms:tri\"\n"
+            "  --log [FILE]         Сохранить JSON-отчёт по требованию\n"
+            "  --lang {auto,en,ru}  Язык справки и диалогов\n\n"
             "ПРИМЕРЫ ЗАПУСКА:\n"
-            "  python join_clips.py analyze --input-dir clips\n"
-            "  python join_clips.py join --input-dir clips --out final.mp4\n"
-            "  python join_clips.py join --input-dir clips --out final.mp4 --seam-vfi film --log -y\n"
-            "  python join_clips.py smooth --input video.mp4 --out smooth.mp4 --seam-vfi film --comfy-url http://127.0.0.1:8188\n"
-            "  python join_clips.py join --input-dir clips --out final.mp4 --mode manual --log\n\n"
-            "Подробная справка по конкретной подкоманде:\n"
-            "  python join_clips.py join --help\n"
-            "  python join_clips.py smooth --help\n"
-            "  python join_clips.py analyze --help",
+            "  python join_clips.py --input-dir clips                  (меню выбора действия)\n"
+            "  python join_clips.py smooth --input-dir clips --dialog  (пакетный smooth -> join_video_1/)\n"
+            "  python join_clips.py upscale --input-dir clips --width 1080 --height 1920 --auto\n"
+            "  python join_clips.py fps --input video.mp4 --fps 48 --interp rife\n"
+            "  python join_clips.py join --input-dir clips --dialog   (с отдельным разделом Audio)\n"
+            "  python join_clips.py join --input-dir clips --mode manual\n\n"
+            "Подробная справка по подкоманде:\n"
+            "  python join_clips.py <smooth|upscale|fps|join|analyze> --help",
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
@@ -7398,15 +8795,12 @@ def main(argv=None):
     )
     sub = ap.add_subparsers(dest="cmd")
 
-    def common(p):
+    def add_io_args(p):
         p.add_argument(
             "--lang",
             choices=["auto", "en", "ru"],
             default="auto",
-            help=T(
-                "CLI help and interactive prompt language (default: auto from terminal locale)",
-                "Язык справки CLI и интерактива (по умолчанию auto - по локали терминала)",
-            ),
+            help=T("CLI help and interactive prompt language", "Язык справки CLI и интерактива"),
         )
         p.add_argument(
             "--input-dir",
@@ -7418,15 +8812,28 @@ def main(argv=None):
             nargs="+",
             default=None,
             metavar="VIDEO",
-            help=T(
-                "Explicit list of clips in join order (alternative to --input-dir)",
-                "Явный список роликов в порядке склейки (альтернатива --input-dir)",
-            ),
+            help=T("Explicit list of input video file(s)", "Явный список входных видеофайлов"),
         )
         p.add_argument(
             "--pattern",
             default=None,
             help=T("Substring filter for file names", "Подстрока фильтра в имени файла"),
+        )
+        p.add_argument(
+            "--out",
+            default=None,
+            help=T("Output video file path (single file or join)", "Путь к итоговому видеофайлу"),
+        )
+        p.add_argument(
+            "--out-dir",
+            default=None,
+            help=T("Output directory for batch processing (default: join_video_<N> in input folder)",
+                   "Папка вывода для пакетной обработки (по умолч. создаёт join_video_<N>)"),
+        )
+        p.add_argument(
+            "-y", "--overwrite",
+            action="store_true",
+            help=T("Overwrite existing output file(s) without asking", "Перезаписать существующий вывод без подтверждения"),
         )
         p.add_argument(
             "--log",
@@ -7435,483 +8842,259 @@ def main(argv=None):
             const="__AUTO__",
             default=None,
             metavar="PATH",
-            help=T(
-                "Write JSON report only on demand (no path -> <out>.report.json / analyze.report.json)",
-                "Писать JSON-отчёт только по требованию (без пути -> <out>.report.json / analyze.report.json)",
-            ),
+            help=T("Write JSON report only on demand", "Писать JSON-отчёт только по требованию"),
         )
         p.add_argument(
-            "--match-db",
-            type=float,
-            default=30.0,
-            help=T(
-                "PSNR threshold (dB) to treat boundary frames as matching",
-                "Порог PSNR (дБ), при котором граничные кадры считаются совпадающими",
-            ),
+            "--keep-temp",
+            action="store_true",
+            help=T("Keep temporary working directory", "Не удалять временную папку"),
+        )
+        p.add_argument(
+            "--cache-dir",
+            default=None,
+            help=T("Directory for intermediate cache", "Папка промежуточного кэша"),
+        )
+        p.add_argument(
+            "--no-cache",
+            action="store_true",
+            help=T("Disable cache read/write", "Отключить кэш"),
+        )
+        p.add_argument(
+            "--comfy-url",
+            default=os.environ.get("COMFY_URL") or "http://127.0.0.1:8188",
+            help=T("ComfyUI server URL (default: http://127.0.0.1:8188)", "Адрес сервера ComfyUI"),
+        )
+        p.add_argument(
+            "--comfy-input",
+            default=os.environ.get("COMFY_INPUT") or None,
+            help=T("Optional local ComfyUI/input path", "Локальная папка ComfyUI/input (необязательна)"),
         )
         p.add_argument(
             "--no-trim-black",
             action="store_true",
-            help=T(
-                "Do not trim black padding frames at clip start/end",
-                "Не обрезать чёрные кадры в начале и в конце роликов",
-            ),
+            help=T("Do not trim black padding frames at clip start/end",
+                   "Не обрезать чёрные кадры в начале и в конце роликов"),
         )
         p.add_argument(
             "--black-thresh",
             type=float,
             default=18.0,
-            help=T(
-                "Mean luma below this value counts as a black frame",
-                "Средняя яркость ниже этого значения считается чёрным кадром",
-            ),
+            help=T("Mean luma below this value counts as black frame",
+                   "Порог средней яркости чёрного кадра"),
         )
+
+    def add_interaction_args(p):
         p.add_argument(
-            "--seam-search",
-            type=int,
-            default=12,
-            help=T(
-                "Search window (frames) for shifted matching seam frames (0 = boundary only)",
-                "Окно поиска общей точки склейки в кадрах (0 - только граничные кадры)",
-            ),
-        )
-        p.add_argument(
-            "--fade-ms",
-            type=int,
-            default=400,
-            help=T(
-                "Static crossfade length in ms (auto/manual); 1.5x longer for different scenes",
-                "Длина статичного растворения в мс (auto/manual); для разных планов в 1.5 раза длиннее",
-            ),
-        )
-        p.add_argument(
-            "--seam-vfi",
-            choices=["none", "rife", "film"],
-            default="none",
-            help=T(
-                "Seam VFI backend: none (no ComfyUI), rife, or film (requires ComfyUI)",
-                "Интерполятор зоны стыка: none (ComfyUI не нужен), rife или film (нужен ComfyUI)",
-            ),
-        )
-        p.add_argument(
-            "--seam-mode",
-            choices=["auto", "crossfade", "morph"],
-            default="auto",
-            help=T(
-                "Seam zone type: auto (per-seam decision), crossfade (VFI crossfade), morph (frame morph)",
-                "Устройство зоны стыка: auto (решение по каждому стыку), crossfade (VFI-растворение), morph (морф)",
-            ),
-        )
-        p.add_argument(
-            "--seam-multiplier",
-            type=int,
-            default=None,
-            help=T(
-                "VFI multiplier M; in morph mode inserted bridge length is Z = M - 1 frames",
-                "Множитель интерполятора M; в режиме morph длина вставляемого моста Z = M - 1 кадров",
-            ),
-        )
-        p.add_argument(
-            "--no-auto-morph",
+            "--auto",
             action="store_true",
-            help=T(
-                "In auto mode, never call ComfyUI: use static crossfade for different scenes",
-                "В режиме auto не вызывать ComfyUI: разные планы сводить статичным растворением",
-            ),
+            help=T("Run automatically without parameter dialogs", "Автоматический запуск без диалогов"),
         )
         p.add_argument(
-            "--seam-preset",
-            choices=sorted(sp.SEAM_PRESETS.keys()),
-            default=None,
-            help=T(
-                "Apply a named seam preset across all seams by default (e.g. fade_short, fade_medium, morph_long)",
-                "Применить именованный пресет ко всем стыкам по умолчанию (напр. fade_short, fade_medium, morph_long)",
-            ),
+            "--dialog",
+            action="store_true",
+            help=T("Interactive dialog to configure parameters cleanly", "Удобный диалог выбора параметров"),
         )
         p.add_argument(
-            "--seam-override",
-            default=None,
-            metavar="SPEC",
-            help=T(
-                "Manual per-seam override: \"1:cut,2:fade@400ms,3:morph@M12\" or preset name \"1:fade_short\" (legacy frames supported)",
-                "Ручная правка стыков: \"1:cut,2:fade@400ms,3:morph@M12\" или имя пресета \"1:fade_short\" (старый формат в кадрах тоже работает)",
-            ),
-        )
-        p.add_argument(
-            "--auto-cut",
-            choices=["auto", "hard", "fade"],
-            default="auto",
-            help=T(
-                "How to join seams of the same shot: auto (adaptive by metrics), "
-                "hard (always a sharp cut), fade (always a smoothing transition)",
-                "Как сводить стыки одного плана: auto (адаптивно по метрикам), "
-                "hard (всегда резкий стык), fade (всегда сглаживание)",
-            ),
-        )
-        p.add_argument(
-            "--width",
-            type=int,
-            default=None,
-            help=T("Target output width (default: first clip width)", "Целевая ширина кадра (по умолчанию как у первого ролика)"),
-        )
-        p.add_argument(
-            "--height",
-            type=int,
-            default=None,
-            help=T("Target output height (default: first clip height)", "Целевая высота кадра (по умолчанию как у первого ролика)"),
-        )
-        p.add_argument(
-            "--fit",
-            choices=["pad", "crop", "blur", "outpaint", "stretch"],
-            default="pad",
-            help=T(
-                "Aspect ratio fit: pad (bars), crop (cut), blur (blurred background), outpaint (ProPainterOutpaint), or stretch (CPU Lanczos)",
-                "Вписывание пропорций: pad (поля), crop (обрезка), blur (размытый фон), outpaint (ProPainterOutpaint) или stretch (растяжение CPU)",
-            ),
-        )
-        p.add_argument(
-            "--max-stretch",
-            type=float,
-            default=None,
-            help=T(
-                "Max aspect distortion %% for --fit stretch (e.g. 5.0); larger diffs fall back to crop/blur",
-                "Макс. искажение (%%) для --fit stretch (напр. 5.0); при превышении откат на crop/blur",
-            ),
-        )
-        p.add_argument(
-            "--crop-anchor",
-            choices=["center", "top", "bottom"],
-            default="center",
-            help=T(
-                "Crop anchor when --fit crop: center, top (trim bottom), or bottom (trim top)",
-                "Якорь обрезки при --fit crop: center, top (срезать низ) или bottom (срезать верх)",
-            ),
-        )
-        p.add_argument(
-            "--outpaint-workflow",
-            default=None,
-            help=T(
-                "API workflow for --fit outpaint (default: propainter_outpaint_offload_api.json / fit_outpaint_api.json)",
-                "API-воркфлоу для --fit outpaint (по умолчанию propainter_outpaint_offload_api.json / fit_outpaint_api.json)",
-            ),
-        )
-        p.add_argument(
-            "--upscale",
-            choices=["cpu", "cpu_cas", "seedvr2"],
-            default="cpu",
-            help=T(
-                "Upscale method for clips smaller than target (default: cpu in join, seedvr2 in upscale)",
-                "Апскейл клипов меньше целевого размера (по умолч. cpu в join, seedvr2 в upscale)",
-            ),
-        )
-        p.add_argument(
-            "--rcas",
-            default="auto",
-            help=T(
-                "RCAS/CAS sharpen strength: 'auto' (default) or float 0.0..2.0",
-                "Сила резкости RCAS/CAS: 'auto' (по умолчанию) или число 0.0..2.0",
-            ),
-        )
-        p.add_argument(
-            "--upscale-workflow",
-            default=None,
-            help=T(
-                "API workflow for --upscale seedvr2 (default: seedvr2_upscale_offload_api.json)",
-                "API-воркфлоу для --upscale seedvr2 (по умолчанию seedvr2_upscale_offload_api.json)",
-            ),
-        )
-        p.add_argument(
-            "--comfy-url",
-            default=os.environ.get("COMFY_URL") or "http://127.0.0.1:8188",
-            help=T("ComfyUI server URL (or env COMFY_URL, default: http://127.0.0.1:8188)",
-                   "Адрес сервера ComfyUI (или COMFY_URL, по умолчанию http://127.0.0.1:8188)"),
-        )
-        p.add_argument(
-            "--comfy-input",
-            default=os.environ.get("COMFY_INPUT") or None,
-            help=T("Optional local ComfyUI/input path (if omitted, uploads via HTTP)",
-                   "Локальная папка ComfyUI/input (необязательна: при пропуске загрузка идёт по HTTP)"),
-        )
-        p.add_argument(
-            "--workflow",
-            default=None,
-            help=T(
-                "Custom ComfyUI API workflow JSON (default: selected by --seam-mode/--seam-vfi)",
-                "API-формат воркфлоу (по умолчанию выбирается по --seam-mode/--seam-vfi)",
-            ),
-        )
-        p.add_argument(
-            "--rife-k",
-            type=int,
-            default=24,
-            help=T(
-                "Seam zone length in frames for VFI crossfade mode (default: 24)",
-                "Длина зоны перехода в кадрах для режима crossfade (по умолчанию 24)",
-            ),
-        )
-        p.add_argument(
-            "--morph-audio",
-            choices=["auto", "ambient", "stretch"],
-            default="auto",
-            help=T(
-                "Audio bridge style on long morphs (>220ms): auto (classify voice/ambient), "
-                "ambient (capped soft tail <=150ms), stretch (forward WSOLA atempo)",
-                "Озвучка длинных морф-мостов (>220 мс): auto (выбор по сигналу), "
-                "ambient (мягкий затухающий хвост <=150 мс), stretch (растяжение вперёд через atempo)",
-            ),
+            "--manual",
+            action="store_true",
+            help=T("In join/smooth: per-seam manual mode; in upscale/fps: open parameter dialog",
+                   "Для join/smooth: ручной выбор по каждому стыку; для upscale/fps: диалог параметров"),
         )
 
-    pa = sub.add_parser(
-        "analyze",
-        help=T("Analyze clips and preview seam decisions without encoding", "Только анализ роликов и предпросмотр плана стыков"),
-        description=T("Analyze clips and preview seam decisions", "Анализ роликов и предпросмотр решений по стыкам"),
-    )
-    common(pa)
-    pa.add_argument(
-        "--min-gap",
-        type=int,
-        default=None,
-        help=T("Minimum frames between internal jumps when analyzing 1 clip",
-               "Минимальный интервал кадров между внутренними скачками (для 1 ролика)"),
-    )
-    pa.set_defaults(func=analyze)
+    def add_seam_args(p):
+        p.add_argument("--match-db", type=float, default=30.0,
+                       help=T("PSNR threshold (dB) for matching boundary frames",
+                              "Порог PSNR (дБ) для совпадающих кадров стыка"))
+        p.add_argument("--seam-search", type=int, default=12,
+                       help=T("Search window (frames) for shifted matching seam frames",
+                              "Окно поиска общей точки склейки в кадрах"))
+        p.add_argument("--fade-ms", type=int, default=400,
+                       help=T("Static dissolve length in ms (default: 400)",
+                              "Длина статичного растворения в мс (по умолч. 400)"))
+        p.add_argument("--seam-vfi", choices=["none", "rife", "film"], default="none",
+                       help=T("Seam VFI backend: none, rife, or film",
+                              "Интерполятор зоны стыка: none, rife или film"))
+        p.add_argument("--seam-mode", choices=["auto", "crossfade", "morph"], default="auto",
+                       help=T("Seam zone type: auto, crossfade, or morph",
+                              "Устройство зоны стыка: auto, crossfade или morph"))
+        p.add_argument("--seam-multiplier", type=int, default=None,
+                       help=T("VFI multiplier M (morph bridge Z = M - 1 frames)",
+                              "Множитель интерполятора M (мост Z = M - 1 кадров)"))
+        p.add_argument("--no-auto-morph", action="store_true",
+                       help=T("In auto mode, never call ComfyUI for morph",
+                              "В режиме auto не вызывать ComfyUI на стыках"))
+        p.add_argument("--seam-preset", choices=sorted(sp.SEAM_PRESETS.keys()), default=None,
+                       help=T("Apply named preset to all seams by default",
+                              "Применить пресет ко всем стыкам по умолчанию"))
+        p.add_argument("--seam-override", default=None, metavar="SPEC",
+                       help=T('Manual per-seam override: "1:cut,2:fade@400ms,3:morph@M12"',
+                              'Ручная правка стыков: "1:cut,2:fade@400ms,3:morph@M12"'))
+        p.add_argument("--auto-cut", choices=["auto", "hard", "fade"], default="auto",
+                       help=T("How to join same-shot seams: auto, hard, or fade",
+                              "Стыки одного плана: auto, hard или fade"))
+        p.add_argument("--workflow", default=None,
+                       help=T("Custom ComfyUI API workflow JSON for seams",
+                              "API-воркфлоу ComfyUI для стыков"))
+        p.add_argument("--rife-k", type=int, default=24,
+                       help=T("Seam zone length in frames for VFI crossfade (default: 24)",
+                              "Длина VFI crossfade-зоны в кадрах (по умолч. 24)"))
 
-    pj = sub.add_parser(
-        "join",
-        help=T("Join clips into final output video", "Собрать итоговый видеофайл"),
-        description=T("Normalize and join clips into a single output file", "Нормализация и склейка роликов в один файл"),
-    )
-    common(pj)
-    pj.add_argument(
-        "--out",
-        required=True,
-        help=T("Output video file path", "Путь к итоговому видеофайлу"),
-    )
-    pj.add_argument(
-        "-y", "--overwrite",
-        action="store_true",
-        help=T("Overwrite output file without asking", "Перезаписать выходной файл без подтверждения"),
-    )
-    pj.add_argument(
-        "--mode",
-        choices=["auto", "manual", "exact", "xfade", "cut", "dip"],
-        default="auto",
-        help=T(
-            "Join mode: auto (default, smart per-seam), manual (Q&A), exact, xfade, cut, dip",
-            "Режим склейки: auto (по умолчанию, умный по стыкам), manual (вопрос-ответ), exact, xfade, cut, dip",
-        ),
-    )
-    pj.add_argument(
-        "-i",
-        "--interactive",
-        action="store_true",
-        help=T(
-            "Interactive Q&A per seam: propose auto settings and allow switching to manual choices",
-            "Интерактивный режим вопрос-ответ на каждом стыке: предлагает свои параметры или ручной выбор",
-        ),
-    )
-    pj.add_argument(
-        "--xfade-ms",
-        type=int,
-        default=120,
-        help=T("Crossfade duration in ms for --mode xfade (default: 120)", "Длина кросс-фейда в мс для --mode xfade (по умолчанию 120)"),
-    )
-    pj.add_argument(
-        "--dip-ms",
-        type=int,
-        default=60,
-        help=T("Audio dip fade duration in ms for --mode dip and 0-frame cuts (default: 60)", "Длина провального кросс-фейда звука в мс для --mode dip и прямых стыков (по умолчанию 60)"),
-    )
-    pj.add_argument(
-        "--no-audio-crossfade",
-        action="store_true",
-        help=T(
-            "Disable automatic audio crossfade / boundary smoothing across all modes",
-            "Выключить автоматический audio crossfade и сглаживание стыков звука во всех режимах",
-        ),
-    )
-    pj.add_argument(
-        "--audio-fade-ms",
-        type=int,
-        default=None,
-        help=T(
-            "Override audio fade/de-click length in ms on 0-frame seams (default: 40ms matched exact overlap, 15ms cuts, 60ms --mode dip)",
-            "Длина аудио-фейда / де-клика в мс для стыков без зоны (по умолч. 40 мс на exact, 15 мс на срезах, 60 мс в --mode dip)",
-        ),
-    )
-    pj.add_argument(
-        "--fps",
-        type=float,
-        default=None,
-        help=T("Target output FPS (default: selected by --fps-pick)", "Целевая частота кадров FPS (по умолчанию по --fps-pick)"),
-    )
-    pj.add_argument(
-        "--keep-temp",
-        action="store_true",
-        help=T("Keep temporary working directory after completion", "Не удалять временную папку после сборки"),
-    )
+    def add_audio_args(p, include_override=True):
+        p.add_argument("--no-audio-crossfade", action="store_true",
+                       help=T("Disable automatic audio crossfade across seams",
+                              "Выключить автоматический audio crossfade"))
+        p.add_argument("--audio-fade-ms", type=int, default=None,
+                       help=T("Audio crossfade/dip duration in ms (arbitrary)",
+                              "Длина аудио-фейда / кросс-фейда в мс (произвольная)"))
+        p.add_argument("--dip-ms", type=int, default=60,
+                       help=T("Audio dip fade duration in ms for 0-frame cuts (default: 60)",
+                              "Длина провального аудио-фейда в мс на прямых стыках (по умолч. 60)"))
+        p.add_argument("--audio-mode", choices=list(AUDIO_MODES), default="auto",
+                       help=T("Audio splice mode: auto, crossfade, dip, or cut",
+                              "Режим склейки звука: auto, crossfade, dip или cut"))
+        p.add_argument("--audio-curve", choices=list(AUDIO_CURVES), default="qsin",
+                       help=T("Audio fade curve shape: qsin (default), tri, hsin, exp, log",
+                              "Форма кривой фейда: qsin (по умолч.), tri, hsin, exp, log"))
+        if include_override:
+            p.add_argument("--audio-override", default=None, metavar="SPEC",
+                           help=T('Per-seam audio override: "1:crossfade@200ms:exp,2:dip@100ms:tri"',
+                                  'Звук по стыкам: "1:crossfade@200ms:exp,2:dip@100ms:tri"'))
+        p.add_argument("--morph-audio", choices=["auto", "ambient", "stretch"], default="auto",
+                       help=T("Audio bridge style on long morphs (>220ms)",
+                              "Озвучка длинных морф-мостов (>220 мс)"))
 
-    pj.add_argument(
-        "--interp",
-        choices=["dup", "minterpolate", "rife", "film"],
-        default="dup",
-        help=T(
-            "FPS conversion method: dup (frame duplication), minterpolate (CPU), rife or film (ComfyUI)",
-            "Приведение fps: dup (дублирование кадров), minterpolate (CPU), rife или film (ComfyUI)",
-        ),
-    )
-    pj.add_argument(
-        "--fps-pick",
-        choices=["first", "lowest", "highest"],
-        default="first",
-        help=T(
-            "How to pick target FPS when --fps is omitted: first, lowest, highest",
-            "Откуда брать целевой fps, если --fps не задан: first, lowest, highest",
-        ),
-    )
-    pj.add_argument(
-        "--rife-chunk",
-        type=int,
-        default=48,
-        help=T("Frames per VFI chunk for --interp rife/film (film auto-caps to 32 unless specified)", "Сколько кадров отдавать в VFI за запрос (для film по умолч. 32)"),
-    )
-    pj.add_argument(
-        "--fps-workflow",
-        default=None,
-        help=T("API workflow for FPS interpolation (default: rife_fps_api.json or film_fps_api.json)", "API-воркфлоу для интерполяции fps (rife_fps_api.json или film_fps_api.json)"),
-    )
-    pj.add_argument(
-        "--cache-dir",
-        default=None,
-        help=T("Directory for seam & FPS interpolation cache (default: .join_clips_cache next to --out)", "Папка кэша стыков и FPS-интерполяции (по умолчанию .join_clips_cache рядом с --out)"),
-    )
-    pj.add_argument(
-        "--no-cache",
-        action="store_true",
-        help=T("Disable reading/writing the seam & FPS interpolation cache", "Отключить кэш стыков и FPS-интерполяции"),
-    )
-    pj.set_defaults(func=join)
+    def add_upscale_args(p, default_upscale="cpu"):
+        p.add_argument("--width", type=int, default=None,
+                       help=T("Target output width", "Целевая ширина кадра"))
+        p.add_argument("--height", type=int, default=None,
+                       help=T("Target output height", "Целевая высота кадра"))
+        p.add_argument("--fit", choices=["pad", "crop", "blur", "outpaint", "stretch"], default="pad",
+                       help=T("Aspect ratio fit: pad, crop, blur, outpaint, or stretch",
+                              "Вписывание пропорций: pad, crop, blur, outpaint или stretch"))
+        p.add_argument("--max-stretch", type=float, default=None,
+                       help=T("Max aspect distortion (%%) for --fit stretch",
+                              "Макс. искажение (%%) для --fit stretch"))
+        p.add_argument("--crop-anchor", choices=["center", "top", "bottom"], default="center",
+                       help=T("Crop anchor when --fit crop: center, top, bottom",
+                              "Якорь обрезки при --fit crop: center, top, bottom"))
+        p.add_argument("--outpaint-workflow", default=None,
+                       help=T("API workflow for --fit outpaint", "API-воркфлоу для --fit outpaint"))
+        p.add_argument("--upscale", choices=["cpu", "cpu_cas", "seedvr2"], default=default_upscale,
+                       help=T("Upscale method: seedvr2, cpu_cas, or cpu",
+                              "Способ апскейла: seedvr2, cpu_cas или cpu"))
+        p.add_argument("--rcas", default="auto",
+                       help=T("RCAS/CAS sharpen strength: 'auto' or float 0.0..2.0",
+                              "Сила резкости RCAS/CAS: 'auto' или число 0.0..2.0"))
+        p.add_argument("--upscale-workflow", default=None,
+                       help=T("API workflow for --upscale seedvr2",
+                              "API-воркфлоу для --upscale seedvr2"))
 
+    def add_fps_args(p, default_interp="dup", include_fps_pick=False):
+        p.add_argument("--fps", type=float, default=None,
+                       help=T("Target output FPS", "Целевой FPS"))
+        if include_fps_pick:
+            p.add_argument("--fps-pick", choices=["first", "lowest", "highest"], default="first",
+                           help=T("Auto FPS target when --fps omitted",
+                                  "Выбор FPS без --fps: first, lowest, highest"))
+        p.add_argument("--interp", choices=["dup", "minterpolate", "rife", "film"], default=default_interp,
+                       help=T("FPS interpolation: rife, film, minterpolate, or dup",
+                              "Интерполяция FPS: rife, film, minterpolate или dup"))
+        p.add_argument("--rife-chunk", type=int, default=48,
+                       help=T("Clip chunk length (frames) for VFI FPS interpolation (default: 48)",
+                              "Размер чанка (кадры) для VFI-интерполяции FPS (по умолч. 48)"))
+        p.add_argument("--fps-workflow", default=None,
+                       help=T("Custom ComfyUI API workflow for RIFE/FILM FPS",
+                              "API-воркфлоу ComfyUI для RIFE/FILM FPS"))
+
+    # --- 1. Single & Batch commands ---
     ps = sub.add_parser(
         "smooth",
-        help=T("Detect and smooth sharp internal jumps inside a single video",
-               "Найти и сгладить резкие скачки/склейки внутри одного ролика"),
-        description=T("Analyze a single video for internal jump cuts and insert smooth morph/crossfade transitions",
-                      "Поиск внутренних скачков в одном видео и сглаживание их морфом или растворением"),
+        help=T("Smooth sharp internal jumps in 1 video or batch folder (keeps size & FPS)",
+               "Сгладить внутренние скачки в 1 ролике или папке (без смены размера и FPS)"),
+        description=T("Exclusive mode: detect and smooth internal jump cuts in 1 video or folder without joining",
+                      "Строгий режим: поиск и сглаживание скачков в 1 ролике или папке без склейки"),
     )
-    common(ps)
-    ps.add_argument(
-        "--out",
-        required=True,
-        help=T("Output video file path", "Путь к итоговому видеофайлу"),
-    )
-    ps.add_argument(
-        "-y", "--overwrite",
-        action="store_true",
-        help=T("Overwrite output file without asking", "Перезаписать выходной файл без подтверждения"),
-    )
-    ps.add_argument(
-        "--mode",
-        choices=["auto", "manual"],
-        default="auto",
-        help=T("Smooth planning mode: auto (default) or manual (interactive Q&A)",
-               "Режим сглаживания: auto (по умолчанию) или manual (вопрос-ответ)"),
-    )
-    ps.add_argument(
-        "-i", "--interactive",
-        action="store_true",
-        help=T("Interactive Q&A for each detected jump", "Интерактивный выбор на каждом найденном скачке"),
-    )
-    ps.add_argument(
-        "--min-gap",
-        type=int,
-        default=None,
-        help=T("Minimum distance in frames between detected internal jumps",
-               "Минимальный интервал в кадрах между соседними скачками"),
-    )
-    ps.add_argument(
-        "--dip-ms",
-        type=int,
-        default=60,
-        help=T("Audio dip fade duration in ms for 0-frame cuts (default: 60)",
-               "Длина провального аудио-фейда в мс на прямых стыках (по умолчанию 60)"),
-    )
-    ps.add_argument(
-        "--no-audio-crossfade",
-        action="store_true",
-        help=T("Disable automatic audio crossfade across detected jumps",
-               "Выключить автоматический audio crossfade на сглаживаемых стыках"),
-    )
-    ps.add_argument(
-        "--audio-fade-ms",
-        type=int,
-        default=None,
-        help=T("Override audio fade length in ms on 0-frame seams",
-               "Длина аудио-фейда в мс для стыков без зоны"),
-    )
-    ps.add_argument(
-        "--fps",
-        type=float,
-        default=None,
-        help=T("Target output FPS (default: keep source FPS)", "Целевой FPS (по умолчанию как у исходника)"),
-    )
-    ps.add_argument(
-        "--keep-temp",
-        action="store_true",
-        help=T("Keep temporary working directory after completion", "Не удалять временную папку после сборки"),
-    )
-    ps.add_argument(
-        "--cache-dir",
-        default=None,
-        help=T("Directory for seam cache (default: .join_clips_cache next to --out)", "Папка кэша стыков (по умолчанию .join_clips_cache рядом с --out)"),
-    )
-    ps.add_argument(
-        "--no-cache",
-        action="store_true",
-        help=T("Disable reading/writing the seam cache", "Отключить кэш стыков"),
-    )
+    add_io_args(ps)
+    add_interaction_args(ps)
+    add_seam_args(ps)
+    add_audio_args(ps, include_override=True)
+    ps.add_argument("--mode", choices=["auto", "manual"], default="auto",
+                    help=T("Smooth mode: auto or manual per jump", "Режим smooth: auto или manual по скачкам"))
+    ps.add_argument("-i", "--interactive", action="store_true",
+                    help=T("Interactive Q&A for each detected jump", "Интерактивный выбор на каждом скачке"))
+    ps.add_argument("--min-gap", type=int, default=None,
+                    help=T("Minimum frames between detected internal jumps",
+                           "Минимальный интервал кадров между скачками"))
     ps.set_defaults(func=smooth)
 
     pu = sub.add_parser(
         "upscale",
-        help=T("Upscale a single video (SeedVR2 offload / CPU+CAS / CPU)",
-               "Апскейл одного видеоролика (SeedVR2 offload / CPU+CAS / CPU)"),
-        description=T("Upscale a single video with SeedVR2 offload or CPU+CAS and preserve audio",
-                      "Повышение разрешения одного видео через SeedVR2 offload или CPU+CAS с сохранением звука"),
+        help=T("Upscale / resize 1 video or batch folder (SeedVR2 / cpu_cas / cpu, keeps FPS)",
+               "Апскейл / размер 1 ролика или папки (SeedVR2 / cpu_cas / cpu, FPS не меняется)"),
+        description=T("Exclusive mode: change video resolution for 1 video or folder while keeping each clip's FPS",
+                      "Строгий режим: изменение разрешения 1 ролика или папки с сохранением FPS каждого файла"),
     )
-    common(pu)
-    pu.add_argument(
-        "--out",
-        required=True,
-        help=T("Output video file path", "Путь к итоговому видеофайлу"),
-    )
-    pu.add_argument(
-        "-y", "--overwrite",
-        action="store_true",
-        help=T("Overwrite output file without asking", "Перезаписать выходной файл без подтверждения"),
-    )
-    pu.add_argument(
-        "--fps",
-        type=float,
-        default=None,
-        help=T("Target output FPS (default: keep source FPS)", "Целевой FPS (по умолчанию как у исходника)"),
-    )
-    pu.add_argument(
-        "--keep-temp",
-        action="store_true",
-        help=T("Keep temporary working directory after completion", "Не удалять временную папку после сборки"),
-    )
-    pu.add_argument(
-        "--cache-dir",
-        default=None,
-        help=T("Directory for upscale cache (default: .join_clips_cache next to --out)", "Папка кэша (по умолчанию .join_clips_cache рядом с --out)"),
-    )
-    pu.add_argument(
-        "--no-cache",
-        action="store_true",
-        help=T("Disable reading/writing the upscale cache", "Отключить кэш апскейла"),
-    )
+    add_io_args(pu)
+    add_interaction_args(pu)
+    add_upscale_args(pu, default_upscale="seedvr2")
     pu.set_defaults(func=upscale)
+
+    pf = sub.add_parser(
+        "fps",
+        help=T("Change FPS for 1 video or batch folder (RIFE / FILM / minterpolate / dup, keeps size)",
+               "Изменить FPS 1 ролика или папки (RIFE / FILM / minterpolate / dup, размер сохраняется)"),
+        description=T("Exclusive mode: change frame rate for 1 video or folder while keeping each clip's resolution",
+                      "Строгий режим: изменение FPS 1 ролика или папки с сохранением разрешения каждого файла"),
+    )
+    add_io_args(pf)
+    add_interaction_args(pf)
+    add_fps_args(pf, default_interp="rife", include_fps_pick=False)
+    pf.set_defaults(func=fps)
+
+    # --- 2. Joining commands ---
+    pj = sub.add_parser(
+        "join",
+        help=T("Join multiple clips into one output video", "Склеить ролики в один видеофайл"),
+        description=T("Normalize and join multiple clips into a single output file",
+                      "Нормализация и склейка роликов в один файл"),
+    )
+    add_io_args(pj)
+    add_interaction_args(pj)
+    add_seam_args(pj)
+    add_audio_args(pj, include_override=True)
+    add_upscale_args(pj, default_upscale="cpu")
+    add_fps_args(pj, default_interp="dup", include_fps_pick=True)
+    pj.add_argument("--mode", choices=["auto", "manual", "exact", "xfade", "cut", "dip"], default="auto",
+                    help=T("Join mode: auto (default), manual (per-seam Q&A), exact, xfade, cut, dip",
+                           "Режим склейки: auto (по умолч.), manual (ручной по каждому стыку), exact, xfade, cut, dip"))
+    pj.add_argument("-i", "--interactive", action="store_true",
+                    help=T("Per-seam Q&A (keeps format unless sizes/FPS differ)",
+                           "Пошаговый опрос на каждом стыке"))
+    pj.add_argument("--xfade-ms", type=int, default=120,
+                    help=T("Crossfade duration in ms for --mode xfade (default: 120)",
+                           "Длина кросс-фейда в мс для --mode xfade (по умолч. 120)"))
+    pj.set_defaults(func=join)
+
+    pa = sub.add_parser(
+        "analyze",
+        help=T("Analyze clips and preview seam decisions without encoding",
+               "Анализ роликов и предпросмотр плана стыков без перекодирования"),
+        description=T("Analyze clips and preview seam decisions",
+                      "Анализ роликов и предпросмотр решений по стыкам"),
+    )
+    add_io_args(pa)
+    add_interaction_args(pa)
+    add_seam_args(pa)
+    add_audio_args(pa, include_override=True)
+    add_upscale_args(pa, default_upscale="cpu")
+    add_fps_args(pa, default_interp="dup", include_fps_pick=True)
+    pa.add_argument("--mode", choices=["auto", "manual", "exact", "xfade", "cut", "dip"], default="auto")
+    pa.add_argument("-i", "--interactive", action="store_true")
+    pa.add_argument("--xfade-ms", type=int, default=120)
+    pa.add_argument("--min-gap", type=int, default=None,
+                    help=T("Minimum frames between internal jumps when analyzing 1 clip",
+                           "Минимальный интервал кадров между внутренними скачками (для 1 ролика)"))
+    pa.set_defaults(func=analyze)
 
     # Определяем подкоманду даже если перед ней указан --lang <val>
     first_pos = None
@@ -7920,69 +9103,89 @@ def main(argv=None):
         if skip_next:
             skip_next = False
             continue
-        if a == "--lang":
+        if a in ("--lang", "--input-dir", "--out", "--out-dir", "--pattern", "--comfy-url", "--comfy-input", "--cache-dir"):
             skip_next = True
             continue
-        if a.startswith("--lang="):
+        if any(a.startswith(opt + "=") for opt in ("--lang", "--input-dir", "--out", "--out-dir", "--pattern", "--comfy-url", "--comfy-input", "--cache-dir")):
             continue
         if not a.startswith("-"):
             first_pos = a
             break
 
-    if first_pos in ("analyze", "join", "smooth", "upscale"):
+    if first_pos in ("analyze", "join", "smooth", "upscale", "fps"):
         args = ap.parse_args(argv)
     elif any(a in ("-h", "--help") for a in argv):
         ap.print_help()
         print("\n" + T(
-            "Note: 'join' subcommand is optional. Run 'join_clips.py join --help' or 'smooth --help' for details.",
-            "Примечание: подкоманда 'join' не обязательна. Подробности: 'join_clips.py join --help' или 'smooth --help'.",
+            "Note: without a subcommand, an interactive Action Dialog opens (unless -y and --out <file> are passed).",
+            "Примечание: без подкоманды открывается диалог выбора действия (кроме случая с -y и --out <файл>).",
         ))
         return 0
     else:
-        # подкоманда не указана - считаем, что нужна сборка
-        args = pj.parse_args(argv)
-        args.cmd = "join"
+        has_force_join = (
+            any(a in ("-y", "--overwrite", "--auto") for a in argv)
+            and any(a == "--out" or a.startswith("--out=") for a in argv)
+        )
+        if has_force_join:
+            args = pj.parse_args(argv)
+            args.cmd = "join"
+        else:
+            picked_cmd, new_argv = _prompt_no_mode_action_dialog(argv, lang=lang)
+            argv = new_argv
+            args = ap.parse_args(argv)
+            args.cmd = picked_cmd
+
     args.lang_resolved = lang
-    # --seam-vfi задан явно? иначе в ручном режиме движок можно выбрать в диалоге
-    args._seam_vfi_explicit = any(a == "--seam-vfi" or a.startswith("--seam-vfi=")
-                                  for a in argv)
-    args._dip_ms_explicit = any(a == "--dip-ms" or a.startswith("--dip-ms=")
-                               for a in argv)
-    args._fps_pick_explicit = any(a == "--fps-pick" or a.startswith("--fps-pick=")
-                                  for a in argv)
-    args._fit_explicit = any(a == "--fit" or a.startswith("--fit=")
-                             for a in argv)
-    args._crop_anchor_explicit = any(a == "--crop-anchor" or a.startswith("--crop-anchor=")
-                                     for a in argv)
-    args._outpaint_workflow_explicit = any(a == "--outpaint-workflow" or a.startswith("--outpaint-workflow=")
-                                           for a in argv)
-    args._interp_explicit = any(a == "--interp" or a.startswith("--interp=")
-                                for a in argv)
-    args._rife_chunk_explicit = any(a == "--rife-chunk" or a.startswith("--rife-chunk=")
-                                    for a in argv)
-    args._width_explicit = any(a == "--width" or a.startswith("--width=")
-                               for a in argv)
-    args._height_explicit = any(a == "--height" or a.startswith("--height=")
-                                for a in argv)
-    args._fps_explicit = any(a == "--fps" or a.startswith("--fps=")
-                             for a in argv)
-    args._mode_explicit = any(a == "--mode" or a.startswith("--mode=")
-                              for a in argv)
-    args._upscale_explicit = any(a == "--upscale" or a.startswith("--upscale=")
-                                 for a in argv)
-    args._upscale_workflow_explicit = any(a == "--upscale-workflow" or a.startswith("--upscale-workflow=")
-                                          for a in argv)
-    if getattr(args, "cmd", None) == "upscale" and not args._upscale_explicit:
-        args.upscale = "seedvr2"
     set_runtime_lang(lang)
+
+    # Взаимоисключение --auto и диалоговых флагов
+    if getattr(args, "auto", False) and (
+        getattr(args, "dialog", False)
+        or getattr(args, "manual", False)
+        or getattr(args, "interactive", False)
+        or getattr(args, "mode", "auto") == "manual"
+    ):
+        ap.error(T(
+            "--auto cannot be combined with --dialog, --manual, --mode manual, or -i",
+            "--auto нельзя совмещать с --dialog, --manual, --mode manual или -i",
+        ))
+
+    if getattr(args, "manual", False):
+        if args.cmd in ("join", "smooth"):
+            args.mode = "manual"
+        else:
+            args.dialog = True
+
+    args._seam_vfi_explicit = any(a == "--seam-vfi" or a.startswith("--seam-vfi=") for a in argv)
+    args._dip_ms_explicit = any(a == "--dip-ms" or a.startswith("--dip-ms=") for a in argv)
+    args._fps_pick_explicit = any(a == "--fps-pick" or a.startswith("--fps-pick=") for a in argv)
+    args._fit_explicit = any(a == "--fit" or a.startswith("--fit=") for a in argv)
+    args._crop_anchor_explicit = any(a == "--crop-anchor" or a.startswith("--crop-anchor=") for a in argv)
+    args._outpaint_workflow_explicit = any(a == "--outpaint-workflow" or a.startswith("--outpaint-workflow=") for a in argv)
+    args._interp_explicit = any(a == "--interp" or a.startswith("--interp=") for a in argv)
+    args._rife_chunk_explicit = any(a == "--rife-chunk" or a.startswith("--rife-chunk=") for a in argv)
+    args._width_explicit = any(a == "--width" or a.startswith("--width=") for a in argv)
+    args._height_explicit = any(a == "--height" or a.startswith("--height=") for a in argv)
+    args._fps_explicit = any(a == "--fps" or a.startswith("--fps=") for a in argv)
+    args._mode_explicit = any(a == "--mode" or a.startswith("--mode=") for a in argv) or bool(getattr(args, "manual", False) and args.cmd in ("join", "smooth"))
+    args._upscale_explicit = any(a == "--upscale" or a.startswith("--upscale=") for a in argv)
+    args._upscale_workflow_explicit = any(a == "--upscale-workflow" or a.startswith("--upscale-workflow=") for a in argv)
+    args._audio_mode_explicit = any(a == "--audio-mode" or a.startswith("--audio-mode=") for a in argv)
+    args._audio_fade_ms_explicit = any(a == "--audio-fade-ms" or a.startswith("--audio-fade-ms=") for a in argv)
+    args._audio_curve_explicit = any(a == "--audio-curve" or a.startswith("--audio-curve=") for a in argv)
+    args._no_audio_crossfade_explicit = ("--no-audio-crossfade" in argv)
+
     args.user_workflow = getattr(args, "workflow", None)
     here = os.path.dirname(os.path.abspath(__file__))
-    if args.cmd in ("join", "smooth", "upscale"):
+
+    if args.cmd in ("join", "smooth", "upscale", "fps"):
         if args.comfy_input and not os.path.isdir(args.comfy_input):
             raise SystemExit(_msg(
                 "--comfy-input directory not found: %s" % args.comfy_input,
                 "папка --comfy-input не найдена: %s" % args.comfy_input,
             ))
+
+    if args.cmd in ("join", "smooth"):
         if getattr(args, "seam_preset", None):
             sp_act, _, _ = sp.preset_to_choice(args.seam_preset, 24.0)
             if sp_act == "morph":
@@ -7999,7 +9202,7 @@ def main(argv=None):
                         "--seam-preset %s unavailable: %s" % (args.seam_preset, why),
                         "--seam-preset %s невозможен: %s" % (args.seam_preset, why),
                     ))
-        if args.seam_override:
+        if getattr(args, "seam_override", None):
             for idx, (action, value) in parse_seam_overrides(args.seam_override).items():
                 if action == "morph":
                     why = morph_block_reason(args, here)
@@ -8015,8 +9218,10 @@ def main(argv=None):
                             "--seam-override: crossfade on seam %d unavailable: %s" % (idx, why),
                             "--seam-override: crossfade на стыке %d невозможен: %s" % (idx, why),
                         ))
-        if args.seam_vfi != "none":
-            if args.mode in ("auto", "manual"):
+        if getattr(args, "audio_override", None):
+            parse_audio_overrides(args.audio_override)
+        if getattr(args, "seam_vfi", "none") != "none":
+            if getattr(args, "mode", "auto") in ("auto", "manual"):
                 tool = "crossfade" if args.seam_mode == "crossfade" else "morph"
             else:
                 tool = "morph" if args.seam_mode == "morph" else "crossfade"
@@ -8027,6 +9232,7 @@ def main(argv=None):
                     "workflow not found: %s" % args.workflow,
                     "не найден воркфлоу: %s" % args.workflow,
                 ))
+
     if args.cmd in ("join", "upscale") and getattr(args, "upscale", "cpu") == "seedvr2":
         if not getattr(args, "upscale_workflow", None):
             args.upscale_workflow = os.path.join(here, "seedvr2_upscale_offload_api.json")
@@ -8035,6 +9241,7 @@ def main(argv=None):
                 "workflow not found: %s" % args.upscale_workflow,
                 "не найден воркфлоу: %s" % args.upscale_workflow,
             ))
+
     if args.cmd in ("join", "upscale") and getattr(args, "fit", "pad") == "outpaint":
         if not getattr(args, "outpaint_workflow", None):
             off_wf = os.path.join(here, "propainter_outpaint_offload_api.json")
@@ -8044,8 +9251,9 @@ def main(argv=None):
                 "workflow not found: %s" % args.outpaint_workflow,
                 "не найден воркфлоу: %s" % args.outpaint_workflow,
             ))
-    if args.cmd == "join" and args.interp in ("rife", "film"):
-        if not args.fps_workflow:
+
+    if args.cmd in ("join", "fps") and getattr(args, "interp", "dup") in ("rife", "film"):
+        if not getattr(args, "fps_workflow", None):
             args.fps_workflow = os.path.join(
                 here, "film_fps_api.json" if args.interp == "film" else "rife_fps_api.json"
             )
@@ -8054,6 +9262,7 @@ def main(argv=None):
                 "workflow not found: %s" % args.fps_workflow,
                 "не найден воркфлоу: %s" % args.fps_workflow,
             ))
+
     prev_sigterm = None
     if threading.current_thread() is threading.main_thread() and hasattr(signal, "SIGTERM"):
         def _sigterm_abort(_signum, _frame):

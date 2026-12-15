@@ -43,24 +43,26 @@ def test_bilingual_help_locale_and_lang_flag():
     r_en = _run_cli(["--help"], env_overrides={"LC_ALL": "en_US.UTF-8", "LANG": "en_US.UTF-8"})
     assert r_en.returncode == 0
     assert "Smart video joining" in r_en.stdout
-    assert "SUBCOMMANDS (subcommand 'join' is optional)" in r_en.stdout
+    assert "1. SINGLE VIDEO & BATCH FOLDER PROCESSING" in r_en.stdout
+    assert "2. JOINING MULTIPLE VIDEOS INTO ONE FILE:" in r_en.stdout
+    assert "fps" in r_en.stdout
 
     r_ru = _run_cli(["--help"], env_overrides={"LC_ALL": "ru_RU.UTF-8", "LANG": "ru_RU.UTF-8"})
     assert r_ru.returncode == 0
     assert "Умная склейка цепочки видеороликов" in r_ru.stdout
-    assert "ПОДКОМАНДЫ (слово 'join' можно опускать)" in r_ru.stdout
+    assert "1. ОДИНОЧНОЕ ВИДЕО И ПАКЕТНАЯ ОБРАБОТКА ПАПКИ" in r_ru.stdout
+    assert "2. СКЛЕЙКА НЕСКОЛЬКИХ ВИДЕО В ОДИН ФАЙЛ:" in r_ru.stdout
 
     # Explicit --lang overrides terminal locale
     r_ov_ru = _run_cli(["--lang", "ru", "join", "--help"], env_overrides={"LC_ALL": "en_US.UTF-8", "LANG": "en_US.UTF-8"})
     assert r_ov_ru.returncode == 0
-    assert "Интерактивный режим вопрос-ответ" in r_ov_ru.stdout
+    assert "Пошаговый опрос на каждом стыке" in r_ov_ru.stdout
     assert "Писать JSON-отчёт только по требованию" in r_ov_ru.stdout
 
     r_ov_en = _run_cli(["--lang", "en", "join", "--help"], env_overrides={"LC_ALL": "ru_RU.UTF-8", "LANG": "ru_RU.UTF-8"})
     assert r_ov_en.returncode == 0
-    assert "Interactive Q&A per seam" in r_ov_en.stdout
+    assert "Per-seam Q&A" in r_ov_en.stdout
     assert "Write JSON report only on demand" in r_ov_en.stdout
-
 
 def test_report_written_only_with_log(tmp_path):
     c1 = str(tmp_path / "clip_01.mp4")
@@ -3222,168 +3224,55 @@ def test_unified_fit_and_upscale_dialog(tmp_path):
     assert rep_cas["clips"][1]["upscale"] is None
 
 def test_single_clip_interactive_dialog(tmp_path):
-    """Single-clip dialog prompts smooth [N/y], fps, size, and upscale (cpu/cpu_cas/seedvr2) or fit on downscale."""
-    import glob, socket, time, urllib.request
-    c_solo = str(tmp_path / "solo_160x284.mp4")
-    _make_clip(c_solo, "red", frames=8, w=160, h=284, fps=24)
+    """Single-clip workflow without subcommand opens exclusive Action Dialog (no combo mode) and runs chosen mode."""
+    c_solo = str(tmp_path / "solo.mp4")
+    _make_clip(c_solo, "blue", frames=24, w=160, h=284, fps=24)
 
-    # 1. Single clip without CLI params: smooth=N, fps=48 (minterpolate), size=240x426 (cpu_cas) -> works offline without ComfyUI!
-    out_up_fps = str(tmp_path / "solo_up_fps.mp4")
-    r1 = _run_cli(
-        ["--input", c_solo, "--out", out_up_fps, "--log", "--lang", "en"],
-        stdin_text="n\n48\n2\n240x426\n2\n",
+    # 1. No subcommand + 1 clip -> Action Dialog -> 2 (upscale) -> 240x426 + cpu_cas -> Enter (auto join_video_1)
+    r_up = _run_cli(
+        ["--input", c_solo, "--lang", "en"],
+        stdin_text="2\n240x426\n2\n\n",
     )
-    assert r1.returncode == 0, r1.stderr + r1.stdout
-    assert "Single input clip:" in r1.stdout
-    assert "smooth (repair internal jumps/cuts) [N/y]:" in r1.stdout
-    assert "cpu_cas" in r1.stdout and "seedvr2" in r1.stdout and "cpu_rcas" not in r1.stdout
-    rep1 = json.load(open(str(tmp_path / "solo_up_fps.report.json"), encoding="utf-8"))
-    assert (rep1["output"]["width"], rep1["output"]["height"]) == (240, 426)
-    assert abs(rep1["output"]["fps"] - 48.0) < 0.2
-    assert rep1["clips"][0]["upscale"]["backend"] == "cpu_cas"
+    assert r_up.returncode == 0, r_up.stderr + r_up.stdout
+    assert "1. SINGLE VIDEO PROCESSING (exclusive mode):" in r_up.stdout
+    jv1 = tmp_path / "join_video_1"
+    assert jv1.is_dir()
+    out_up = jv1 / "upscale_solo.mp4"
+    assert out_up.is_file()
+    inf_up = jc.ffprobe(str(out_up))
+    assert (inf_up["width"], inf_up["height"]) == (240, 426)
+    assert abs(inf_up["fps"] - 24.0) < 0.2  # upscale preserves original FPS
 
-    # 2. Downscale with aspect difference + smooth=y on a single clip containing a sharp internal cut
-    p1 = str(tmp_path / "part1.mp4")
-    p2 = str(tmp_path / "part2.mp4")
-    c_jump = str(tmp_path / "solo_with_jump.mp4")
-    _make_clip(p1, "red", frames=16, w=160, h=284, fps=24)
-    _make_clip(p2, "blue", frames=16, w=160, h=284, fps=24)
-    r_cat = _run_cli(["join", "--input", p1, p2, "--out", c_jump, "--mode", "cut", "-y"])
-    assert r_cat.returncode == 0, r_cat.stderr + r_cat.stdout
-
-    out_sm_crop = str(tmp_path / "solo_sm_crop.mp4")
-    # smooth=y -> auto (1), fps=Enter (24), size=160x240 (smaller -> offers fit), fit=1 (center crop)
-    r2 = _run_cli(
-        ["--input", c_jump, "--out", out_sm_crop, "--log", "--lang", "en"],
-        stdin_text="y\n1\n\n160x240\n1\n",
+    # 2. Subcommand `fps --dialog` -> target 48fps + minterpolate -> keeps 160x284 resolution
+    out_fps = str(tmp_path / "solo_48fps.mp4")
+    r_fps = _run_cli(
+        ["fps", "--input", c_solo, "--out", out_fps, "--dialog", "--lang", "en", "--log"],
+        stdin_text="48\n3\n",
     )
-    assert r2.returncode == 0, r2.stderr + r2.stdout
-    assert "Choose smooth mode:" in r2.stdout
-    assert "1) auto" in r2.stdout and "2) morph" in r2.stdout and "3) rife" in r2.stdout and "4) film" in r2.stdout
-    assert "choose fit into 160x240" in r2.stdout
-    assert "Upscale choice" not in r2.stdout
-    rep2 = json.load(open(str(tmp_path / "solo_sm_crop.report.json"), encoding="utf-8"))
-    assert rep2["smooth"] is True
-    if jc.np is not None:
-        assert len(rep2["seams"]) == 1
-    assert (rep2["output"]["width"], rep2["output"]["height"]) == (160, 240)
+    assert r_fps.returncode == 0, r_fps.stderr + r_fps.stdout
+    inf_fps = jc.ffprobe(out_fps)
+    assert (inf_fps["width"], inf_fps["height"]) == (160, 284)
+    assert abs(inf_fps["fps"] - 48.0) < 0.2
 
-    # 3. Single clip with smooth=y + fps=48 (rife) + size=240x426 (seedvr2) via mock ComfyUI
-    comfy_in = tmp_path / "comfy_in"
-    comfy_in.mkdir()
-    mock_work = tmp_path / "mock_work"
-    mock_work.mkdir()
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        port = s.getsockname()[1]
-    proc = subprocess.Popen(
-        [
-            sys.executable, os.path.join(REPO, "mock_comfy.py"), str(port),
-            "--input-dir", str(comfy_in), "--work-dir", str(mock_work),
-        ],
-        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    # 3. `smooth --dialog` -> choose auto / morph / rife / film
+    out_sm = str(tmp_path / "solo_sm.mp4")
+    r_sm = _run_cli(
+        ["smooth", "--input", c_solo, "--out", out_sm, "--dialog", "--lang", "ru"],
+        stdin_text="1\nN\n",
     )
-    try:
-        for _ in range(30):
-            try:
-                urllib.request.urlopen(f"http://127.0.0.1:{port}/object_info/SeedVR2VideoUpscalerOffload", timeout=1)
-                break
-            except Exception:
-                time.sleep(0.1)
-        out_full = str(tmp_path / "solo_full_ai.mp4")
-        # smooth=y -> film (4), fps=48 -> 3 (rife), size=240x426 -> 3 (seedvr2)
-        r3 = _run_cli(
-            [
-                "--input", c_jump, "--out", out_full,
-                "--comfy-url", f"http://127.0.0.1:{port}",
-                "--comfy-input", str(comfy_in), "--log", "--lang", "en",
-            ],
-            stdin_text="y\nfilm\n48\n3\n240x426\n3\n",
-        )
-        assert r3.returncode == 0, r3.stderr + r3.stdout
-        assert len(glob.glob(str(mock_work / "mock_seedvr2_*.mp4"))) == 1
-        rep3 = json.load(open(str(tmp_path / "solo_full_ai.report.json"), encoding="utf-8"))
-        assert rep3["smooth"] is True
-        assert rep3["vfi_backend"] == "film"
-        if jc.np is not None:
-            assert len(rep3["seams"]) == 1
-        assert rep3["clips"][0]["upscale"]["backend"] == "seedvr2"
-        assert (rep3["output"]["width"], rep3["output"]["height"]) == (240, 426)
-        assert abs(rep3["output"]["fps"] - 48.0) < 0.2
-    finally:
-        proc.terminate()
-        proc.wait(timeout=5)
+    assert r_sm.returncode == 0, r_sm.stderr + r_sm.stdout
+    assert "1) auto" in r_sm.stdout and "2) morph" in r_sm.stdout and "3) rife" in r_sm.stdout and "4) film" in r_sm.stdout
 
-    # 4. Explicit CLI params skip the single-clip dialog; EOF stdin falls back safely
-    out_cli = str(tmp_path / "solo_explicit.mp4")
-    r4 = _run_cli(["--input", c_solo, "--out", out_cli, "--width", "160", "--height", "284", "--lang", "en"], stdin_text="")
-    assert r4.returncode == 0, r4.stderr + r4.stdout
-    assert "Single input clip:" not in r4.stdout
-
-    out_eof = str(tmp_path / "solo_eof.mp4")
-    r5 = _run_cli(["--input", c_solo, "--out", out_eof, "--lang", "en"], stdin_text="")
-    assert r5.returncode == 0, r5.stderr + r5.stdout
-    assert "using default settings for single clip" in r5.stdout
-
-    # 5. Direct in-process check of smooth + upscale + fps repair path (works even without numpy)
-    import unittest.mock as mock
-    out_inproc = str(tmp_path / "solo_inproc_sm.mp4")
-    fake_seams = [{
-        "index": 0, "frame": 15, "time_sec": 0.667,
-        "from": "solo_with_jump.mp4#f15", "to": "solo_with_jump.mp4#f16",
-        "psnr_db": 8.5, "mae": 95.0, "matched": False, "shifted": False,
-        "a_index": 15, "b_index": 16, "ssim": 0.1, "zncc": 0.0, "dluma": 20.0,
-        "shift_dx": 0, "shift_dy": 0, "intra_mae": 1.0, "intra_ssim": 0.99,
-        "jump_ratio": 95.0, "ssim_drop": 0.89, "zone": 0, "action": "hard_cut", "class": "different",
-    }]
-    a_inproc = argparse.Namespace(
-        lang="en", lang_resolved="en", input_dir="clips", input=[c_jump], pattern=None,
-        out=out_inproc, overwrite=True, report=str(tmp_path / "solo_inproc_sm.report.json"),
-        match_db=30.0, mode="auto", seam_vfi="none", seam_mode="auto", seam_multiplier=None,
-        seam_preset=None, seam_override=None, no_auto_morph=False,
-        seam_search=8, xfade_ms=250, fade_ms=250, dip_ms=60, no_audio_crossfade=False, audio_fade_ms=None,
-        morph_audio="auto", comfy_url="http://127.0.0.1:8188", comfy_input=None,
-        workflow=None, rife_k=24, black_thresh=16.0, no_trim_black=False,
-        width=None, height=None, fit="pad", crop_anchor="center", max_stretch=None,
-        outpaint_workflow=None, upscale="cpu", rcas="auto", upscale_workflow=None,
-        fps=None, keep_temp=False, interp="dup", fps_pick="first", rife_chunk=48,
-        fps_workflow=None, cache_dir=None, no_cache=True, min_gap=None, interactive=False,
-        _width_explicit=False, _height_explicit=False, _fps_explicit=False,
-        _fps_pick_explicit=False, _fit_explicit=False, _crop_anchor_explicit=False,
-        _interp_explicit=False, _upscale_explicit=False, _mode_explicit=False,
-        _seam_vfi_explicit=False, _dip_ms_explicit=False, _rife_chunk_explicit=False,
-        _outpaint_workflow_explicit=False, _upscale_workflow_explicit=False,
+    # 4. `upscale --dialog` downscale + aspect change triggers crop/fit menu cleanly
+    out_down = str(tmp_path / "solo_down.mp4")
+    r_down = _run_cli(
+        ["upscale", "--input", c_solo, "--out", out_down, "--dialog", "--lang", "en"],
+        stdin_text="120x120\n1\n",
     )
-    ans_inproc = iter(["y", "auto", "48", "2", "240x426", "2"])  # smooth=y(auto), fps=48(minterpolate), size=240x426(cpu_cas)
-    with mock.patch("builtins.input", side_effect=lambda _="": next(ans_inproc)), \
-         mock.patch.object(jc, "detect_internal_seams", return_value=fake_seams):
-        jc.join(a_inproc)
-    rep_inproc = json.load(open(str(tmp_path / "solo_inproc_sm.report.json"), encoding="utf-8"))
-    assert rep_inproc["smooth"] is True
-    assert len(rep_inproc["seams"]) == 1
-    assert rep_inproc["seams"][0]["action"] == "soft_fade"
-    assert (rep_inproc["output"]["width"], rep_inproc["output"]["height"]) == (240, 426)
-    assert abs(rep_inproc["output"]["fps"] - 48.0) < 0.2
-
-    # 6. Unit checks for all 4 smooth sub-options: auto / morph / rife / film
-    for choice, exp_seam_mode, exp_vfi in [
-        ("auto", "auto", "none"),
-        ("morph", "morph", "film"),
-        ("rife", "auto", "rife"),
-        ("film", "auto", "film"),
-    ]:
-        a_sm = argparse.Namespace(
-            mode="auto", seam_mode="auto", seam_vfi="none", workflow=None, user_workflow=None,
-            fit="pad", crop_anchor="center", upscale="cpu", outpaint_workflow=None,
-            upscale_workflow=None, interp="dup", fps_workflow=None,
-            _interp_explicit=False,
-        )
-        ans_sm = iter(["y", choice, "", ""])
-        with mock.patch("builtins.input", side_effect=lambda _="": next(ans_sm)):
-            jc.prompt_single_clip_dialog({"name": "solo.mp4", "width": 720, "height": 1280, "fps": 24.0, "frames": 24, "duration": 1.0}, a_sm, REPO, lang="ru")
-        assert a_sm._single_smooth is True
-        assert a_sm.seam_mode == exp_seam_mode
-        assert a_sm.seam_vfi == exp_vfi
+    assert r_down.returncode == 0, r_down.stderr + r_down.stdout
+    assert "Target aspect/size fit:" in r_down.stdout
+    inf_down = jc.ffprobe(out_down)
+    assert (inf_down["width"], inf_down["height"]) == (120, 120)
 
 
 def test_single_clip_upscale_before_fps_order(tmp_path):
@@ -3538,3 +3427,178 @@ def test_comfy_cancel_on_ctrl_c(tmp_path):
             cli_proc.wait(timeout=3)
         mock_proc.terminate()
         mock_proc.wait(timeout=5)
+
+
+
+def test_batch_smooth_upscale_fps_and_auto_join_video_dir(tmp_path):
+    """Batch smooth / upscale / fps keep unrequested dimensions/FPS, skip matching clips, and write to join_video_<N>."""
+    in_dir = tmp_path / "batch_clips"
+    in_dir.mkdir()
+    c1 = str(in_dir / "c1_160_24.mp4")
+    c2 = str(in_dir / "c2_240_30.mp4")
+    _make_clip(c1, "red", frames=12, w=160, h=284, fps=24)
+    _make_clip(c2, "green", frames=15, w=240, h=426, fps=30)
+
+    # 1. Batch upscale to 240x426: c2 is skipped cleanly, c1 is upscaled; both keep their original FPS!
+    r_up = _run_cli([
+        "upscale", "--input-dir", str(in_dir),
+        "--width", "240", "--height", "426", "--upscale", "cpu_cas", "--fit", "stretch",
+        "--auto", "--log", "--lang", "en",
+    ])
+    assert r_up.returncode == 0, r_up.stderr + r_up.stdout
+    jv1 = in_dir / "join_video_1"
+    assert jv1.is_dir()
+    rep_up = json.load(open(str(jv1 / "upscale_batch.report.json"), encoding="utf-8"))
+    assert len(rep_up["items"]) == 2
+    assert rep_up["items"][0]["report"]["skipped"] is False
+    assert rep_up["items"][1]["report"]["skipped"] is True
+    i1 = jc.ffprobe(str(jv1 / "c1_160_24.mp4"))
+    i2 = jc.ffprobe(str(jv1 / "c2_240_30.mp4"))
+    assert (i1["width"], i1["height"]) == (240, 426) and abs(i1["fps"] - 24.0) < 0.2
+    assert (i2["width"], i2["height"]) == (240, 426) and abs(i2["fps"] - 30.0) < 0.2
+
+    # 2. Batch fps -> 30 fps (minterpolate): creates join_video_2 (join_video_1 ignored!), c2 skipped, c1 keeps 160x284!
+    r_fps = _run_cli([
+        "fps", "--input-dir", str(in_dir),
+        "--fps", "30", "--interp", "minterpolate",
+        "--auto", "--log", "--lang", "en",
+    ])
+    assert r_fps.returncode == 0, r_fps.stderr + r_fps.stdout
+    jv2 = in_dir / "join_video_2"
+    assert jv2.is_dir()
+    rep_fps = json.load(open(str(jv2 / "fps_batch.report.json"), encoding="utf-8"))
+    assert len(rep_fps["items"]) == 2
+    assert rep_fps["items"][0]["report"]["skipped"] is False
+    assert rep_fps["items"][1]["report"]["skipped"] is True
+    f1 = jc.ffprobe(str(jv2 / "c1_160_24.mp4"))
+    f2 = jc.ffprobe(str(jv2 / "c2_240_30.mp4"))
+    assert (f1["width"], f1["height"]) == (160, 284) and abs(f1["fps"] - 30.0) < 0.2
+    assert (f2["width"], f2["height"]) == (240, 426) and abs(f2["fps"] - 30.0) < 0.2
+
+    # 3. Batch smooth into explicit --out-dir -> keeps both resolutions & FPS intact
+    out_sm_dir = tmp_path / "sm_out"
+    r_sm = _run_cli([
+        "smooth", "--input-dir", str(in_dir), "--out-dir", str(out_sm_dir),
+        "--auto", "--lang", "en",
+    ])
+    assert r_sm.returncode == 0, r_sm.stderr + r_sm.stdout
+    s1 = jc.ffprobe(str(out_sm_dir / "c1_160_24.mp4"))
+    s2 = jc.ffprobe(str(out_sm_dir / "c2_240_30.mp4"))
+    assert (s1["width"], s1["height"]) == (160, 284) and abs(s1["fps"] - 24.0) < 0.2
+    assert (s2["width"], s2["height"]) == (240, 426) and abs(s2["fps"] - 30.0) < 0.2
+
+    # 4. Read-only input dir fallback for allocate_auto_output_dir
+    ro_dir = tmp_path / "ro_clips"
+    ro_dir.mkdir()
+    ro_clip = str(ro_dir / "ro.mp4")
+    _make_clip(ro_clip, "white", frames=6, w=160, h=284, fps=24)
+    fallback_cwd = tmp_path / "cwd_fallback"
+    fallback_cwd.mkdir()
+    old_cwd = os.getcwd()
+    try:
+        os.chmod(str(ro_dir), 0o555)
+        os.chdir(str(fallback_cwd))
+        auto_out = jc.allocate_auto_output_dir([ro_clip], input_dir=str(ro_dir))
+        if os.geteuid() != 0:
+            assert os.path.dirname(auto_out) == str(fallback_cwd)
+        assert os.path.basename(auto_out) == "join_video_1"
+    finally:
+        os.chdir(old_cwd)
+        os.chmod(str(ro_dir), 0o755)
+
+
+def test_exclusive_cli_flags_and_action_dialog_routing(tmp_path):
+    """Cross-mode flags are rejected; missing subcommand opens Action Dialog for multi-clip folders too."""
+    in_dir = tmp_path / "folder"
+    in_dir.mkdir()
+    c1 = str(in_dir / "a.mp4")
+    c2 = str(in_dir / "b.mp4")
+    _make_clip(c1, "red", frames=12, w=160, h=284, fps=24)
+    _make_clip(c2, "blue", frames=12, w=160, h=284, fps=24)
+
+    # Exclusive flag checks
+    assert _run_cli(["smooth", "--input", c1, "--fps", "48"]).returncode != 0
+    assert _run_cli(["upscale", "--input", c1, "--seam-vfi", "film"]).returncode != 0
+    assert _run_cli(["fps", "--input", c1, "--upscale", "seedvr2"]).returncode != 0
+    # Mutual exclusion --auto + --dialog / --manual
+    assert _run_cli(["join", "--input-dir", str(in_dir), "--auto", "--dialog"]).returncode != 0
+    assert _run_cli(["upscale", "--input", c1, "--auto", "--manual"]).returncode != 0
+
+    # No subcommand on folder -> Action Dialog -> pick 7 (fps) -> enter 30, interp 4 (dup), Enter for auto folder
+    r_act = _run_cli(
+        ["--input-dir", str(in_dir), "--lang", "en"],
+        stdin_text="7\n30\n4\n\n",
+    )
+    assert r_act.returncode == 0, r_act.stderr + r_act.stdout
+    assert "2. BATCH FOLDER PROCESSING" in r_act.stdout
+    jv1 = in_dir / "join_video_1"
+    assert (jv1 / "a.mp4").is_file() and (jv1 / "b.mp4").is_file()
+    assert abs(jc.ffprobe(str(jv1 / "a.mp4"))["fps"] - 30.0) < 0.2
+
+
+def test_join_audio_dialog_curves_compensation_and_manual_per_seam(tmp_path):
+    """Test join --dialog Audio section, A/V-synced crossfade compensation, dip curve, and manual [u] per-seam audio."""
+    c1 = str(tmp_path / "c1.mp4")
+    c2 = str(tmp_path / "c2.mp4")
+    c3 = str(tmp_path / "c3.mp4")
+    _make_clip(c1, "red", frames=24, fps=24)
+    _make_clip(c2, "blue", frames=24, fps=24)
+    _make_clip(c3, "green", frames=24, fps=24)
+
+    # 1. join --dialog -> Format Enter/Enter, Seam Enter(auto), Audio 2(crossfade) -> 220ms -> 4(exp)
+    out_dlg = str(tmp_path / "dlg_audio.mp4")
+    r_dlg = _run_cli(
+        ["join", "--input", c1, c2, "--out", out_dlg, "--dialog", "--lang", "en", "--log"],
+        stdin_text="\n\n1\n2\n220\n4\n",
+    )
+    assert r_dlg.returncode == 0, r_dlg.stderr + r_dlg.stdout
+    assert "=== Join: Audio settings ===" in r_dlg.stdout
+    rep_dlg = json.load(open(str(tmp_path / "dlg_audio.report.json"), encoding="utf-8"))
+    assert rep_dlg["audio"]["mode"] == "crossfade"
+    assert rep_dlg["audio"]["fade_ms"] == 220
+    assert rep_dlg["audio"]["curve"] == "exp"
+    assert rep_dlg["seams"][0]["audio"] in ("crossfade", "compensated_crossfade", "exact_crossfade")
+    # Zero A/V desync: audio duration must match video duration tightly!
+    info_dlg = jc.ffprobe(out_dlg)
+    assert abs(info_dlg["duration"] - (rep_dlg["output"]["frames"] / 24.0)) < 0.04
+
+    # 1b. Arbitrary long crossfade on a 0-frame cut triggers WSOLA tempo compensation (zero desync!)
+    out_comp = str(tmp_path / "comp_cut_audio.mp4")
+    r_comp = _run_cli([
+        "join", "--input", c1, c2, "--out", out_comp, "--mode", "cut",
+        "--audio-mode", "crossfade", "--audio-fade-ms", "260", "--audio-curve", "exp",
+        "--auto", "--log",
+    ])
+    assert r_comp.returncode == 0, r_comp.stderr + r_comp.stdout
+    rep_comp = json.load(open(str(tmp_path / "comp_cut_audio.report.json"), encoding="utf-8"))
+    assert rep_comp["seams"][0]["audio"] == "compensated_crossfade"
+    comp_info = jc.ffprobe(out_comp)
+    assert abs(comp_info["duration"] - (rep_comp["output"]["frames"] / 24.0)) < 0.04
+
+    # 2. join --mode manual -> seam 1 [u] crossfade@200ms:exp -> accept, seam 2 [u] dip@100ms:tri -> accept
+    out_man = str(tmp_path / "man_audio.mp4")
+    r_man = _run_cli(
+        ["join", "--input", c1, c2, c3, "--out", out_man, "--mode", "manual", "--lang", "en", "--log"],
+        stdin_text="u\n2\n200\n4\na\nu\n3\n100\n2\na\n",
+    )
+    assert r_man.returncode == 0, r_man.stderr + r_man.stdout
+    assert '--audio-override "1:crossfade@200ms:exp,2:dip@100ms:tri"' in r_man.stdout
+    rep_man = json.load(open(str(tmp_path / "man_audio.report.json"), encoding="utf-8"))
+    assert rep_man["seams"][0]["audio_detail"]["mode"] == "crossfade"
+    assert rep_man["seams"][0]["audio_detail"]["ms"] == 200
+    assert rep_man["seams"][0]["audio_detail"]["curve"] == "exp"
+    assert rep_man["seams"][1]["audio_detail"]["mode"] == "dip"
+    assert rep_man["seams"][1]["audio_detail"]["ms"] == 100
+    assert rep_man["seams"][1]["audio_detail"]["curve"] == "tri"
+
+    # 3. Replay --audio-override in --auto mode reproduces exact per-seam audio
+    out_rep = str(tmp_path / "rep_audio.mp4")
+    r_rep = _run_cli([
+        "join", "--input", c1, c2, c3, "--out", out_rep, "--auto",
+        "--audio-override", "1:crossfade@200ms:exp,2:dip@100ms:tri", "--log",
+    ])
+    assert r_rep.returncode == 0, r_rep.stderr + r_rep.stdout
+    rep_rep = json.load(open(str(tmp_path / "rep_audio.report.json"), encoding="utf-8"))
+    assert rep_rep["seams"][0]["audio_detail"]["curve"] == "exp"
+    assert rep_rep["seams"][1]["audio_detail"]["curve"] == "tri"
+    assert rep_rep["seams"][1]["audio"] == "dip_fade"
