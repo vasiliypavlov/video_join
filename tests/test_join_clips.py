@@ -669,8 +669,10 @@ def test_smooth_single_video_detects_and_repairs_jump(tmp_path):
         proc.wait(timeout=5)
 
 def test_explicit_seam_vfi_prompts_cpu_or_abort_when_comfy_unreachable(tmp_path):
-    """Unreachable ComfyUI warns about CPU limitations and lets user abort (Q) or switch to CPU mode (c)."""
+    """Unreachable ComfyUI warns about CPU limitations and lets user abort (Q), retry ComfyUI (r), or switch to CPU mode (c)."""
+    import argparse
     import socket
+    from unittest import mock
     c1 = str(tmp_path / "c1.mp4")
     c2 = str(tmp_path / "c2.mp4")
     _make_clip(c1, "red", frames=15)
@@ -689,6 +691,7 @@ def test_explicit_seam_vfi_prompts_cpu_or_abort_when_comfy_unreachable(tmp_path)
     )
     assert rj.returncode != 0
     assert "CPU-only mode limitations" in (rj.stdout + rj.stderr)
+    assert "r = retry" in (rj.stdout + rj.stderr)
     assert not os.path.exists(out_j)
 
     out_s = str(tmp_path / "out_s_abort.mp4")
@@ -698,14 +701,37 @@ def test_explicit_seam_vfi_prompts_cpu_or_abort_when_comfy_unreachable(tmp_path)
     )
     assert rs.returncode != 0
     assert "Ограничения режима CPU" in (rs.stdout + rs.stderr)
+    assert "r = повтор" in (rs.stdout + rs.stderr)
     assert not os.path.exists(out_s)
 
-    # 2. Choosing 'c' switches cleanly to CPU FFmpeg fallback
+    # 1b. Choosing 'r' retries ComfyUI connection (both EN 'r' and RU 'п'), and recovers once ComfyUI starts
+    attempts = {"n": 0}
+    def fake_check_vfi(url, backend):
+        attempts["n"] += 1
+        if attempts["n"] < 3:
+            raise SystemExit(f"Cannot connect to {url}")
+    a_retry = argparse.Namespace(
+        comfy_url=bad_url,
+        mode="cut", seam_vfi="film", interp="dup", fit="pad", upscale="cpu",
+        cmd="join", overwrite=False, interactive=False,
+    )
+    answers = iter(["x", "r", "п"])
+    with mock.patch.object(jc, "check_vfi_node", side_effect=fake_check_vfi), \
+         mock.patch.object(jc, "print_comfy_status") as m_status, \
+         mock.patch("builtins.input", side_effect=lambda _p="": next(answers)):
+        jc.ensure_comfy_ready_or_prompt_cpu(a_retry)
+    assert attempts["n"] == 3
+    assert a_retry.seam_vfi == "film"
+    m_status.assert_called_once()
+
+    # 2. Choosing 'r' via real CLI retries ComfyUI connection, then 'c' switches cleanly to CPU FFmpeg fallback
     out_cpu_j = str(tmp_path / "out_j_cpu.mp4")
     rcj = _run_cli(
         ["join", "--input", c1, c2, "--out", out_cpu_j, "--seam-vfi", "film", "--comfy-url", bad_url, "--log", "--lang", "en"],
-        stdin_text="c\n",
+        stdin_text="x\nr\nc\n",
     )
+    assert "Retrying ComfyUI connection..." in rcj.stdout
+    assert rcj.stdout.count("ComfyUI is unavailable:") == 2
     assert rcj.returncode == 0, rcj.stderr + rcj.stdout
     assert "Switched to CPU mode" in rcj.stdout
     rep_j = json.load(open(str(tmp_path / "out_j_cpu.report.json"), encoding="utf-8"))
@@ -3602,3 +3628,80 @@ def test_join_audio_dialog_curves_compensation_and_manual_per_seam(tmp_path):
     assert rep_rep["seams"][0]["audio_detail"]["curve"] == "exp"
     assert rep_rep["seams"][1]["audio_detail"]["curve"] == "tri"
     assert rep_rep["seams"][1]["audio"] == "dip_fade"
+def test_default_dialogs_without_auto_downscale_fit_and_unified_manual(tmp_path):
+    """Without --auto, missing WxH/FPS or smaller target dimensions always open dialogs (with fit menu), and --manual is unified."""
+    c_hd = str(tmp_path / "hd.mp4")
+    c_hd2 = str(tmp_path / "hd2.mp4")
+    _make_clip(c_hd, "red", frames=12, w=240, h=432, fps=24)
+    _make_clip(c_hd2, "blue", frames=12, w=240, h=432, fps=24)
+
+    # 1. upscale WITHOUT --auto and WITHOUT --width/--height (no --dialog needed!) -> opens WxH & upscale dialog
+    out_up_dlg = str(tmp_path / "up_prompted.mp4")
+    r_up_def = _run_cli(
+        ["upscale", "--input", c_hd, "--out", out_up_dlg, "--lang", "en"],
+        stdin_text="480x864\n3\n",
+    )
+    assert r_up_def.returncode == 0, r_up_def.stderr + r_up_def.stdout
+    assert "Target WxH" in r_up_def.stdout
+    assert "Choose upscale method:" in r_up_def.stdout
+    info_up = jc.ffprobe(out_up_dlg)
+    assert (info_up["width"], info_up["height"]) == (480, 864)
+
+    # 2. upscale with smaller --width/--height (SAME aspect ratio 240x426 -> 120x214) without --auto/--fit -> shows fit menu!
+    out_shrink = str(tmp_path / "shrunk_same_ar.mp4")
+    r_shrink = _run_cli(
+        ["upscale", "--input", c_hd, "--out", out_shrink, "--width", "120", "--height", "216", "--lang", "en", "--log"],
+        stdin_text="1\n",
+    )
+    assert r_shrink.returncode == 0, r_shrink.stderr + r_shrink.stdout
+    assert "Target aspect/size fit" in r_shrink.stdout
+    assert "crop center" in r_shrink.stdout and "stretch" in r_shrink.stdout
+    rep_shrink = json.load(open(str(tmp_path / "shrunk_same_ar.report.json"), encoding="utf-8"))
+    assert rep_shrink["target"]["fit"] == "crop"
+    assert (rep_shrink["output"]["width"], rep_shrink["output"]["height"]) == (120, 216)
+
+    # 3. upscale --auto skips dialog completely
+    out_up_auto = str(tmp_path / "up_auto.mp4")
+    r_up_auto = _run_cli([
+        "upscale", "--input", c_hd, "--out", out_up_auto,
+        "--width", "120", "--height", "216", "--auto", "--lang", "en",
+    ])
+    assert r_up_auto.returncode == 0, r_up_auto.stderr + r_up_auto.stdout
+    assert "Target aspect/size fit" not in r_up_auto.stdout
+
+    # 4. join with smaller target dimensions (same aspect ratio 240x426 -> 120x214) -> shows fit menu!
+    out_join_shrink = str(tmp_path / "join_shrink.mp4")
+    r_j_shrink = _run_cli(
+        ["join", "--input", c_hd, c_hd2, "--out", out_join_shrink, "--width", "120", "--height", "216", "--lang", "en", "--log"],
+        stdin_text="7\n",
+    )
+    assert r_j_shrink.returncode == 0, r_j_shrink.stderr + r_j_shrink.stdout
+    assert "choose downscale/fit method:" in r_j_shrink.stdout
+    rep_js = json.load(open(str(tmp_path / "join_shrink.report.json"), encoding="utf-8"))
+    assert rep_js["target"]["fit"] == "stretch"
+    assert (rep_js["output"]["width"], rep_js["output"]["height"]) == (120, 216)
+
+    # 5. fps WITHOUT --auto and WITHOUT --fps -> opens FPS & interp dialog
+    out_fps_dlg = str(tmp_path / "fps_prompted.mp4")
+    r_fps_def = _run_cli(
+        ["fps", "--input", c_hd, "--out", out_fps_dlg, "--lang", "en"],
+        stdin_text="30\n4\n",
+    )
+    assert r_fps_def.returncode == 0, r_fps_def.stderr + r_fps_def.stdout
+    assert "Target FPS" in r_fps_def.stdout
+    assert "FPS upsampling method:" in r_fps_def.stdout
+    assert abs(jc.ffprobe(out_fps_dlg)["fps"] - 30.0) < 0.2
+
+    # 6. Unified --manual works cleanly on join without --mode manual; --help avoids duality
+    h_en = _run_cli(["--lang", "en", "-h"])
+    assert "--mode manual" not in h_en.stdout
+    assert "--manual" in h_en.stdout and "--dialog" in h_en.stdout and "--auto" in h_en.stdout
+
+    out_man_u = str(tmp_path / "join_manual_unified.mp4")
+    r_man_u = _run_cli(
+        ["join", "--input", c_hd, c_hd2, "--out", out_man_u, "--manual", "--lang", "en", "--log"],
+        stdin_text="2\nA\n",
+    )
+    assert r_man_u.returncode == 0, r_man_u.stderr + r_man_u.stdout
+    rep_mu = json.load(open(str(tmp_path / "join_manual_unified.report.json"), encoding="utf-8"))
+    assert rep_mu["target"]["mode"] == "manual"

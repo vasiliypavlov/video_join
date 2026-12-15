@@ -2678,7 +2678,7 @@ def print_comfy_status(comfy_url, backend, comfy_input=None):
 
 
 def prompt_comfy_cpu_fallback(args, reason):
-    """При недоступном ComfyUI предупреждает об ограничениях CPU и предлагает: режим CPU или выход."""
+    """При недоступном ComfyUI предупреждает об ограничениях CPU и предлагает: CPU, повтор подключения или выход."""
     print(_msg(
         "\nComfyUI is unavailable: %s" % reason,
         "\nComfyUI недоступен: %s" % reason,
@@ -2703,32 +2703,44 @@ def prompt_comfy_cpu_fallback(args, reason):
             "  - Внимание: принудительные morph/crossfade в --seam-override невозможны без ComfyUI.",
         ))
     prompt = _msg(
-        "Continue in CPU mode (FFmpeg) or abort? [c = CPU / Q = quit]: ",
-        "Продолжить в режиме CPU (FFmpeg) или завершить скрипт? [c = CPU / Q = завершить]: ",
+        "Continue in CPU mode (FFmpeg), retry ComfyUI, or abort? [c = CPU / r = retry / Q = quit]: ",
+        "Продолжить в режиме CPU (FFmpeg), повторить подключение к ComfyUI или завершить скрипт? [c = CPU / r = повтор / Q = завершить]: ",
     )
-    try:
-        ans = input(prompt).strip().lower()
-    except (EOFError, KeyboardInterrupt):
-        ans = ""
-    if ans in ("c", "cpu", "1", "y", "yes", "д", "да", "с"):
-        args._vfi_block_reason = str(reason)
-        args.seam_vfi = "none"
-        args.workflow = None
-        if getattr(args, "interp", None) in ("rife", "film"):
-            args.interp = "minterpolate"
-        if getattr(args, "fit", None) == "outpaint":
-            args.fit = "blur"
-        if getattr(args, "upscale", None) == "seedvr2":
-            args.upscale = "cpu_cas"
+    while True:
+        try:
+            ans = input(prompt).strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            ans = ""
+        if ans in ("r", "retry", "п", "повтор", "к"):
+            print(_msg(
+                "Retrying ComfyUI connection...",
+                "Повторное подключение к ComfyUI...",
+            ))
+            return "retry"
+        if ans in ("c", "cpu", "1", "y", "yes", "д", "да", "с"):
+            args._vfi_block_reason = str(reason)
+            args.seam_vfi = "none"
+            args.workflow = None
+            if getattr(args, "interp", None) in ("rife", "film"):
+                args.interp = "minterpolate"
+            if getattr(args, "fit", None) == "outpaint":
+                args.fit = "blur"
+            if getattr(args, "upscale", None) == "seedvr2":
+                args.upscale = "cpu_cas"
+            print(_msg(
+                "Switched to CPU mode (FFmpeg soft_fade / minterpolate / blur / cpu_cas).",
+                "Переключено в режим CPU (FFmpeg soft_fade / minterpolate / blur / cpu_cas).",
+            ))
+            return "cpu"
+        if ans in ("", "q", "quit", "exit", "й", "в", "выход"):
+            raise SystemExit(_msg(
+                "Aborted: start ComfyUI, pass the right --comfy-url (or COMFY_URL), or omit --seam-vfi for CPU mode.",
+                "Работа завершена. Запустите ComfyUI, укажите нужный --comfy-url (или COMFY_URL), либо уберите --seam-vfi для режима CPU.",
+            ))
         print(_msg(
-            "Switched to CPU mode (FFmpeg soft_fade / minterpolate / blur / cpu_cas).",
-            "Переключено в режим CPU (FFmpeg soft_fade / minterpolate / blur / cpu_cas).",
+            "Please enter c (CPU), r (retry ComfyUI), or Q (quit).",
+            "Введите c (CPU), r (повтор ComfyUI) или Q (выход).",
         ))
-        return
-    raise SystemExit(_msg(
-        "Aborted: start ComfyUI, pass the right --comfy-url (or COMFY_URL), or omit --seam-vfi for CPU mode.",
-        "Работа завершена. Запустите ComfyUI, укажите нужный --comfy-url (или COMFY_URL), либо уберите --seam-vfi для режима CPU.",
-    ))
 
 
 def _workflow_upscale_node_type(workflow_path):
@@ -2822,52 +2834,56 @@ def ensure_comfy_ready_or_prompt_cpu(args, needs_upscale=True, has_seams=True, n
     need_upscale_comfy = bool(needs_upscale and upscale_val == "seedvr2")
     if not need_seam and not need_interp and not need_outpaint and not need_upscale_comfy:
         return
-    parts = []
-    outpaint_node_label = "ProPainterOutpaint"
-    upscale_node_label = None
-    try:
-        if need_seam:
-            check_vfi_node(args.comfy_url, seam_vfi)
-            parts.append(seam_vfi)
-        if need_interp and (not need_seam or seam_vfi != interp_val):
-            check_vfi_node(args.comfy_url, interp_val)
-            if interp_val not in parts:
-                parts.append(interp_val)
-        if need_outpaint:
-            explicit_op = getattr(args, "_outpaint_workflow_explicit", False)
-            outpaint_node_label, _ = check_outpaint_node(
-                args.comfy_url,
-                workflow_path=(getattr(args, "outpaint_workflow", None) if explicit_op else None),
-            )
-            if not explicit_op:
-                here_dir = os.path.dirname(os.path.abspath(__file__))
-                cand_wf = (
-                    "propainter_outpaint_offload_api.json"
-                    if outpaint_node_label == "ProPainterOutpaintOffload"
-                    else "fit_outpaint_api.json"
+    while True:
+        parts = []
+        outpaint_node_label = "ProPainterOutpaint"
+        upscale_node_label = None
+        try:
+            if need_seam:
+                check_vfi_node(args.comfy_url, seam_vfi)
+                parts.append(seam_vfi)
+            if need_interp and (not need_seam or seam_vfi != interp_val):
+                check_vfi_node(args.comfy_url, interp_val)
+                if interp_val not in parts:
+                    parts.append(interp_val)
+            if need_outpaint:
+                explicit_op = getattr(args, "_outpaint_workflow_explicit", False)
+                outpaint_node_label, _ = check_outpaint_node(
+                    args.comfy_url,
+                    workflow_path=(getattr(args, "outpaint_workflow", None) if explicit_op else None),
                 )
-                cand_path = os.path.join(here_dir, cand_wf)
-                if os.path.exists(cand_path):
-                    args.outpaint_workflow = cand_path
-            parts.append(outpaint_node_label)
-        if need_upscale_comfy:
-            explicit_up = getattr(args, "_upscale_workflow_explicit", False)
-            upscale_node_label, _ = check_upscale_node(
-                args.comfy_url,
-                backend=upscale_val,
-                workflow_path=(getattr(args, "upscale_workflow", None) if explicit_up else None),
-            )
-            if not explicit_up:
-                here_dir = os.path.dirname(os.path.abspath(__file__))
-                cand_wf = "seedvr2_upscale_offload_api.json"
-                cand_path = os.path.join(here_dir, cand_wf)
-                if os.path.exists(cand_path):
-                    args.upscale_workflow = cand_path
-            parts.append(upscale_node_label)
-        label = " + ".join(parts) if parts else "ComfyUI"
-        print_comfy_status(args.comfy_url, label, getattr(args, "comfy_input", None))
-    except SystemExit as exc:
-        prompt_comfy_cpu_fallback(args, exc)
+                if not explicit_op:
+                    here_dir = os.path.dirname(os.path.abspath(__file__))
+                    cand_wf = (
+                        "propainter_outpaint_offload_api.json"
+                        if outpaint_node_label == "ProPainterOutpaintOffload"
+                        else "fit_outpaint_api.json"
+                    )
+                    cand_path = os.path.join(here_dir, cand_wf)
+                    if os.path.exists(cand_path):
+                        args.outpaint_workflow = cand_path
+                parts.append(outpaint_node_label)
+            if need_upscale_comfy:
+                explicit_up = getattr(args, "_upscale_workflow_explicit", False)
+                upscale_node_label, _ = check_upscale_node(
+                    args.comfy_url,
+                    backend=upscale_val,
+                    workflow_path=(getattr(args, "upscale_workflow", None) if explicit_up else None),
+                )
+                if not explicit_up:
+                    here_dir = os.path.dirname(os.path.abspath(__file__))
+                    cand_wf = "seedvr2_upscale_offload_api.json"
+                    cand_path = os.path.join(here_dir, cand_wf)
+                    if os.path.exists(cand_path):
+                        args.upscale_workflow = cand_path
+                parts.append(upscale_node_label)
+            label = " + ".join(parts) if parts else "ComfyUI"
+            print_comfy_status(args.comfy_url, label, getattr(args, "comfy_input", None))
+            return
+        except SystemExit as exc:
+            if prompt_comfy_cpu_fallback(args, exc) == "retry":
+                continue
+            return
 
 
 def run_seam_interpolation(comfy_url, workflow_path, comfy_input, clip_a, clip_b, seam_frames,
@@ -3325,7 +3341,7 @@ def run_upscale_clip(comfy_url, backend, workflow_path, comfy_input, src,
         up_tw, up_th = int(target_w), int(target_h)
     elif fit in ("pad", "blur", "outpaint"):
         scale_up = min(target_w / float(max(1, src_w)), target_h / float(max(1, src_h)))
-        if scale_up < 1.0:
+        if backend not in ("cpu", "cpu_cas") and scale_up < 1.0:
             scale_up = 1.0
         up_tw = max(16, int(round(src_w * scale_up / 2.0)) * 2)
         up_th = max(16, int(round(src_h * scale_up / 2.0)) * 2)
@@ -4030,8 +4046,12 @@ def prompt_single_clip_dialog(info, args, here, lang="en"):
 
 def prompt_target_format(infos, args, here, lang="en", force_dialog=False, force_auto=False):
     """Интерактивный выбор разрешения, fit (pad/crop), FPS и --interp при --dialog или отличиях роликов."""
-    def_w = int(args.width or infos[0].get("width") or 1280)
-    def_h = int(args.height or infos[0].get("height") or 720)
+    ref_w0 = int(infos[0].get("width") or 1280)
+    ref_h0 = int(infos[0].get("height") or 720)
+    if getattr(args, "width", None) or getattr(args, "height", None):
+        def_w, def_h = _upscale_target_for_clip(ref_w0, ref_h0, args)
+    else:
+        def_w, def_h = ref_w0, ref_h0
     def_fps = float(pick_fps(infos, args))
 
     if force_auto:
@@ -4039,7 +4059,8 @@ def prompt_target_format(infos, args, here, lang="en", force_dialog=False, force
 
     interactive_mode = (
         getattr(args, "mode", "auto") == "manual"
-        or getattr(args, "interactive", False)
+        or bool(getattr(args, "manual", False))
+        or bool(getattr(args, "interactive", False))
     )
     if len(infos) == 1 and not force_dialog:
         return def_w, def_h, def_fps
@@ -4079,21 +4100,50 @@ def prompt_target_format(infos, args, here, lang="en", force_dialog=False, force
         and args.fps is None
         and not getattr(args, "_fps_pick_explicit", False)
     )
-    if not need_res_prompt and not need_fps_prompt:
+    pre_stats = [_clip_fit_stats(rw, rh, def_w, def_h) for (rw, rh) in ordered_sizes]
+    pre_aspect_diff = (max((st["pad_gap"] for st in pre_stats), default=0) >= 2)
+    pre_downscale_any = any(rw > def_w or rh > def_h for (rw, rh) in ordered_sizes)
+    pre_upscale_any = any(rw < def_w or rh < def_h for (rw, rh) in ordered_sizes)
+    need_explicit_fit = (
+        (pre_aspect_diff or pre_downscale_any)
+        and not getattr(args, "_fit_explicit", False)
+        and not getattr(args, "_crop_anchor_explicit", False)
+        and (force_dialog or len(ordered_sizes) > 1 or getattr(args, "_width_explicit", False) or getattr(args, "_height_explicit", False))
+    )
+    need_explicit_up = (
+        pre_upscale_any
+        and force_dialog
+        and not getattr(args, "_upscale_explicit", False)
+    )
+    need_explicit_interp = (
+        force_dialog
+        and ordered_fps
+        and def_fps > min(ordered_fps) + 0.01
+        and not getattr(args, "_interp_explicit", False)
+    )
+    if not (need_res_prompt or need_fps_prompt or need_explicit_fit or need_explicit_up or need_explicit_interp):
         return def_w, def_h, def_fps
 
     width, height, fps = def_w, def_h, def_fps
     eof_hit = False
     prompted_any = False
     aspect_differs = False
+    downscale_any = False
 
     if need_res_prompt:
         print("")
-        print(_tr(
-            lang,
-            "Clip resolutions differ -> choose target output resolution:",
-            "Разрешения роликов различаются -> выберите итоговое разрешение:",
-        ))
+        if len(ordered_sizes) > 1:
+            print(_tr(
+                lang,
+                "Clip resolutions differ -> choose target output resolution:",
+                "Разрешения роликов различаются -> выберите итоговое разрешение:",
+            ))
+        else:
+            print(_tr(
+                lang,
+                "Target output resolution (all clips %dx%d):" % (def_w, def_h),
+                "Итоговое разрешение (все ролики %dx%d):" % (def_w, def_h),
+            ))
         max_area_sz = max(ordered_sizes, key=lambda s: s[0] * s[1])
         most_sz = max(ordered_sizes, key=lambda s: size_counts[s]) if len(ordered_sizes) > 1 else None
         for idx, (rw, rh) in enumerate(ordered_sizes, 1):
@@ -4176,76 +4226,81 @@ def prompt_target_format(infos, args, here, lang="en", force_dialog=False, force
                 "  Неверный ввод. Введите 1..%d, WxH или нажмите Enter." % len(ordered_sizes),
             ))
 
-        stats_list = [_clip_fit_stats(rw, rh, width, height) for (rw, rh) in ordered_sizes]
-        max_gap = max((st["pad_gap"] for st in stats_list), default=0)
-        max_loss = max((st["crop_loss_pct"] for st in stats_list), default=0.0)
-        max_cut = max((st["crop_cut"] for st in stats_list), default=0)
-        max_stretch = max((st.get("stretch_pct", 0.0) for st in stats_list), default=0.0)
-        aspect_differs = (max_gap >= 2)
-        upscale_candidates = [(rw, rh) for (rw, rh) in ordered_sizes if rw < width or rh < height]
-        upscale_chosen_in_fit = False
+    stats_list = [_clip_fit_stats(rw, rh, width, height) for (rw, rh) in ordered_sizes]
+    max_gap = max((st["pad_gap"] for st in stats_list), default=0)
+    max_loss = max((st["crop_loss_pct"] for st in stats_list), default=0.0)
+    max_cut = max((st["crop_cut"] for st in stats_list), default=0)
+    max_stretch = max((st.get("stretch_pct", 0.0) for st in stats_list), default=0.0)
+    aspect_differs = (max_gap >= 2)
+    downscale_any = any(rw > width or rh > height for (rw, rh) in ordered_sizes)
+    upscale_candidates = [(rw, rh) for (rw, rh) in ordered_sizes if rw < width or rh < height]
+    upscale_chosen_in_fit = False
+    allow_fit_prompts = (need_res_prompt or force_dialog or downscale_any)
+    allow_up_prompts = (need_res_prompt or force_dialog)
 
-        def _apply_fit_token(tok):
-            t = tok.strip().lower()
-            if t in ("1", "center"):
-                args.fit = "crop"
-                args.crop_anchor = "center"
-                return True
-            if t in ("2", "top"):
-                args.fit = "crop"
-                args.crop_anchor = "top"
-                return True
-            if t in ("3", "bottom"):
-                args.fit = "crop"
-                args.crop_anchor = "bottom"
-                return True
-            if t in ("4", "blur"):
-                args.fit = "blur"
-                args.crop_anchor = "center"
-                return True
-            if t in ("5", "propainteroutpaint", "propainter", "outpaint"):
-                args.fit = "outpaint"
-                args.crop_anchor = "center"
-                if not getattr(args, "outpaint_workflow", None):
-                    off_wf = os.path.join(here, "propainter_outpaint_offload_api.json")
-                    args.outpaint_workflow = off_wf if os.path.exists(off_wf) else os.path.join(here, "fit_outpaint_api.json")
-                return True
-            if t in ("6", "none", "pad"):
-                args.fit = "pad"
-                args.crop_anchor = "center"
-                return True
-            if t in ("7", "stretch"):
-                args.fit = "stretch"
-                args.crop_anchor = "center"
-                return True
-            return False
+    def _apply_fit_token(tok):
+        t = tok.strip().lower()
+        if t in ("1", "center"):
+            args.fit = "crop"
+            args.crop_anchor = "center"
+            return True
+        if t in ("2", "top"):
+            args.fit = "crop"
+            args.crop_anchor = "top"
+            return True
+        if t in ("3", "bottom"):
+            args.fit = "crop"
+            args.crop_anchor = "bottom"
+            return True
+        if t in ("4", "blur"):
+            args.fit = "blur"
+            args.crop_anchor = "center"
+            return True
+        if t in ("5", "propainteroutpaint", "propainter", "outpaint"):
+            args.fit = "outpaint"
+            args.crop_anchor = "center"
+            if not getattr(args, "outpaint_workflow", None):
+                off_wf = os.path.join(here, "propainter_outpaint_offload_api.json")
+                args.outpaint_workflow = off_wf if os.path.exists(off_wf) else os.path.join(here, "fit_outpaint_api.json")
+            return True
+        if t in ("6", "none", "pad"):
+            args.fit = "pad"
+            args.crop_anchor = "center"
+            return True
+        if t in ("7", "stretch"):
+            args.fit = "stretch"
+            args.crop_anchor = "center"
+            return True
+        return False
 
-        def _apply_upscale_token(tok, allow_short_nums=False):
-            t = tok.strip().lower()
-            if t in (("1", "8", "cpu") if allow_short_nums else ("8", "cpu")):
-                args.upscale = "cpu"
-                return True
-            if t in (("2", "9", "cpu_cas", "cas") if allow_short_nums else ("9", "cpu_cas", "cas")):
-                args.upscale = "cpu_cas"
-                return True
-            if t in (("3", "10", "seedvr2", "gpu") if allow_short_nums else ("10", "seedvr2", "gpu")):
-                args.upscale = "seedvr2"
-                if not getattr(args, "upscale_workflow", None):
-                    args.upscale_workflow = os.path.join(here, "seedvr2_upscale_offload_api.json")
-                return True
-            return False
+    def _apply_upscale_token(tok, allow_short_nums=True):
+        t = tok.strip().lower()
+        if t in (("1", "8", "cpu") if allow_short_nums else ("8", "cpu")):
+            args.upscale = "cpu"
+            return True
+        if t in (("2", "9", "cpu_cas", "cas") if allow_short_nums else ("9", "cpu_cas", "cas")):
+            args.upscale = "cpu_cas"
+            return True
+        if t in (("3", "10", "seedvr2", "gpu") if allow_short_nums else ("10", "seedvr2", "gpu")):
+            args.upscale = "seedvr2"
+            if not getattr(args, "upscale_workflow", None):
+                args.upscale_workflow = os.path.join(here, "seedvr2_upscale_offload_api.json")
+            return True
+        return False
 
-        if (
-            aspect_differs
-            and not eof_hit
-            and not getattr(args, "_fit_explicit", False)
-            and not getattr(args, "_crop_anchor_explicit", False)
-        ):
-            def_is_stretch = (max_stretch <= 5.0)
-            def_is_crop = (not def_is_stretch) and (max_loss <= 8.0)
-            def_is_blur = (not def_is_stretch) and (not def_is_crop)
-            def_key = "stretch" if def_is_stretch else ("center" if def_is_crop else "blur")
-            show_up_section = (not getattr(args, "_upscale_explicit", False))
+    if (
+        allow_fit_prompts
+        and (aspect_differs or downscale_any)
+        and not eof_hit
+        and not getattr(args, "_fit_explicit", False)
+        and not getattr(args, "_crop_anchor_explicit", False)
+    ):
+        def_is_stretch = (max_stretch <= 5.0)
+        def_is_crop = (not def_is_stretch) and (max_loss <= 8.0)
+        def_is_blur = (not def_is_stretch) and (not def_is_crop)
+        def_key = "stretch" if def_is_stretch else ("center" if def_is_crop else "blur")
+        show_up_section = (not getattr(args, "_upscale_explicit", False))
+        if aspect_differs:
             print(_tr(
                 lang,
                 "Aspect ratios differ (pad bars up to %d px, crop ~%.1f%% / %d px, stretch ~%.1f%%) -> fit into %dx%d:"
@@ -4253,213 +4308,228 @@ def prompt_target_format(infos, args, here, lang="en", force_dialog=False, force
                 "Пропорции различаются (полосы до %d px, обрезка ~%.1f%% / %d px, растяжение ~%.1f%%) -> как вписать в %dx%d:"
                 % (max_gap, max_loss, max_cut, max_stretch, width, height),
             ))
-            if show_up_section:
-                print(_tr(lang, "  [fit - aspect handling]", "  [fit - пропорции / поля / обрезка]"))
+        else:
             print(_tr(
                 lang,
-                "  1) center             - crop symmetrically around center (no black bars)%s"
-                % (" [default]" if def_is_crop else ""),
-                "  1) center             - обрезать симметрично по центру (без чёрных полос)%s"
-                % (" [по умолч.]" if def_is_crop else ""),
+                "Target %dx%d is smaller than input clip(s) -> choose downscale/fit method:" % (width, height),
+                "Целевой размер %dx%d меньше входных роликов -> выберите способ уменьшения / вписывания (fit):" % (width, height),
             ))
-            print(_tr(
-                lang,
-                "  2) top                - anchor top/left, crop bottom/right (keep heads/top)",
-                "  2) top                - прижать к верху/левому краю, подрезать снизу/справа",
-            ))
-            print(_tr(
-                lang,
-                "  3) bottom             - anchor bottom/right, crop top/left (trim top)",
-                "  3) bottom             - прижать к низу/правому краю, подрезать сверху/слева",
-            ))
-            print(_tr(
-                lang,
-                "  4) blur               - blurred zoom background (no crop, no black bars)%s"
-                % (" [default]" if def_is_blur else ""),
-                "  4) blur               - размытый фон по краям (без обрезки и чёрных полос)%s"
-                % (" [по умолч.]" if def_is_blur else ""),
-            ))
-            print(_tr(
-                lang,
-                "  5) ProPainterOutpaint - AI outpaint missing edges via ComfyUI (no crop, no bars)",
-                "  5) ProPainterOutpaint - нейросетью дорисовать края через ComfyUI (без обрезки и полос)",
-            ))
-            print(_tr(
-                lang,
-                "  6) none               - keep full frame with black pad bars",
-                "  6) none               - оставить весь кадр с чёрными полосами (pad)",
-            ))
-            print(_tr(
-                lang,
-                "  7) stretch            - stretch frame on CPU to %dx%d (distortion ~%.1f%%, no crop/bars)%s"
-                % (width, height, max_stretch, " [default]" if def_is_stretch else ""),
-                "  7) stretch            - растянуть кадр на CPU до %dx%d (искажение ~%.1f%%, без обрезки/полос)%s"
-                % (width, height, max_stretch, " [по умолч.]" if def_is_stretch else ""),
-            ))
-            if show_up_section:
-                if upscale_candidates:
-                    max_up_s = max(
-                        max(width / float(max(1, rw)), height / float(max(1, rh)))
-                        for (rw, rh) in upscale_candidates
-                    )
-                    def_up_hint = "seedvr2" if max_up_s >= 1.25 else "cpu_cas"
-                    up_hdr = _tr(
-                        lang,
-                        "  [upscale - clips smaller than %dx%d (up to %.2fx)]" % (width, height, max_up_s),
-                        "  [upscale - ролики меньше %dx%d (до %.2fx)]" % (width, height, max_up_s),
-                    )
-                else:
-                    def_up_hint = "cpu"
-                    up_hdr = _tr(
-                        lang,
-                        "  [upscale / sharpen - all clips >= %dx%d (optional CAS on resize)]" % (width, height),
-                        "  [upscale / резкость - все ролики >= %dx%d (опционально CAS при ресайзе)]" % (width, height),
-                    )
-                print(up_hdr)
-                print(_tr(
+        if show_up_section:
+            print(_tr(lang, "  [fit - aspect & resize handling]", "  [fit - пропорции / уменьшение / обрезка]"))
+        print(_tr(
+            lang,
+            "  1) center             - crop symmetrically around center (no black bars)%s"
+            % (" [default]" if def_is_crop else ""),
+            "  1) center             - обрезать симметрично по центру (без чёрных полос)%s"
+            % (" [по умолч.]" if def_is_crop else ""),
+        ))
+        print(_tr(
+            lang,
+            "  2) top                - anchor top/left, crop bottom/right (keep heads/top)",
+            "  2) top                - прижать к верху/левому краю, подрезать снизу/справа",
+        ))
+        print(_tr(
+            lang,
+            "  3) bottom             - anchor bottom/right, crop top/left (trim top)",
+            "  3) bottom             - прижать к низу/правому краю, подрезать сверху/слева",
+        ))
+        print(_tr(
+            lang,
+            "  4) blur               - blurred zoom background (no crop, no black bars)%s"
+            % (" [default]" if def_is_blur else ""),
+            "  4) blur               - размытый фон по краям (без обрезки и чёрных полос)%s"
+            % (" [по умолч.]" if def_is_blur else ""),
+        ))
+        print(_tr(
+            lang,
+            "  5) ProPainterOutpaint - AI outpaint missing edges via ComfyUI (no crop, no bars)",
+            "  5) ProPainterOutpaint - нейросетью дорисовать края через ComfyUI (без обрезки и полос)",
+        ))
+        print(_tr(
+            lang,
+            "  6) none               - keep full frame with black pad bars",
+            "  6) none               - оставить весь кадр с чёрными полосами (pad)",
+        ))
+        print(_tr(
+            lang,
+            "  7) stretch            - stretch/scale frame on CPU to %dx%d (distortion ~%.1f%%, no crop/bars)%s"
+            % (width, height, max_stretch, " [default]" if def_is_stretch else ""),
+            "  7) stretch            - растянуть/уменьшить кадр на CPU до %dx%d (искажение ~%.1f%%, без обрезки/полос)%s"
+            % (width, height, max_stretch, " [по умолч.]" if def_is_stretch else ""),
+        ))
+        if show_up_section:
+            if upscale_candidates:
+                max_up_s = max(
+                    max(width / float(max(1, rw)), height / float(max(1, rh)))
+                    for (rw, rh) in upscale_candidates
+                )
+                def_up_hint = "seedvr2" if max_up_s >= 1.25 else "cpu_cas"
+                up_hdr = _tr(
                     lang,
-                    "  8) cpu                - Lanczos scaling on CPU (fast, no GPU)%s"
-                    % (" [default]" if def_up_hint == "cpu" else ""),
-                    "  8) cpu                - Lanczos на CPU (быстро, без GPU)%s"
-                    % (" [по умолч.]" if def_up_hint == "cpu" else ""),
-                ))
-                print(_tr(
+                    "  [upscale - clips smaller than %dx%d (up to %.2fx)]" % (width, height, max_up_s),
+                    "  [upscale - ролики меньше %dx%d (до %.2fx)]" % (width, height, max_up_s),
+                )
+            else:
+                def_up_hint = "cpu"
+                up_hdr = _tr(
                     lang,
-                    "  9) cpu_cas            - Lanczos on CPU + adaptive CAS sharpen (no GPU)%s"
-                    % (" [default]" if def_up_hint == "cpu_cas" else ""),
-                    "  9) cpu_cas            - Lanczos на CPU + адаптивная резкость CAS (без GPU)%s"
-                    % (" [по умолч.]" if def_up_hint == "cpu_cas" else ""),
-                ))
-                print(_tr(
+                    "  [upscale / sharpen - all clips >= %dx%d (optional CAS on resize)]" % (width, height),
+                    "  [upscale / резкость - все ролики >= %dx%d (опционально CAS при ресайзе)]" % (width, height),
+                )
+            print(up_hdr)
+            print(_tr(
+                lang,
+                "  8) cpu                - Lanczos scaling on CPU (fast, no GPU)%s"
+                % (" [default]" if def_up_hint == "cpu" else ""),
+                "  8) cpu                - Lanczos на CPU (быстро, без GPU)%s"
+                % (" [по умолч.]" if def_up_hint == "cpu" else ""),
+            ))
+            print(_tr(
+                lang,
+                "  9) cpu_cas            - Lanczos on CPU + adaptive CAS sharpen (no GPU)%s"
+                % (" [default]" if def_up_hint == "cpu_cas" else ""),
+                "  9) cpu_cas            - Lanczos на CPU + адаптивная резкость CAS (без GPU)%s"
+                % (" [по умолч.]" if def_up_hint == "cpu_cas" else ""),
+            ))
+            print(_tr(
+                lang,
+                " 10) seedvr2            - AI SeedVR2 (3B fp8 offload) + built-in RCAS via ComfyUI%s"
+                % (" [default]" if def_up_hint == "seedvr2" else ""),
+                " 10) seedvr2            - нейросеть SeedVR2 (3B fp8 offload) + встроенный RCAS в ComfyUI%s"
+                % (" [по умолч.]" if def_up_hint == "seedvr2" else ""),
+            ))
+            print(_tr(
+                lang,
+                "  Tip: enter 1..7 (fit), 8..10 (keep fit=%s + upscale), or combo like 7+10 / 7+seedvr2." % def_key,
+                "  Подсказка: введите 1..7 (fit), 8..10 (fit=%s + upscale), или пару 7+10 / 7+seedvr2." % def_key,
+            ))
+        while True:
+            try:
+                fit_raw = input(_tr(
                     lang,
-                    " 10) seedvr2            - AI SeedVR2 (3B fp8 offload) + built-in RCAS via ComfyUI%s"
-                    % (" [default]" if def_up_hint == "seedvr2" else ""),
-                    " 10) seedvr2            - нейросеть SeedVR2 (3B fp8 offload) + встроенный RCAS в ComfyUI%s"
-                    % (" [по умолч.]" if def_up_hint == "seedvr2" else ""),
-                ))
-                print(_tr(
-                    lang,
-                    "  Tip: enter 1..7 (fit), 8..10 (keep fit=%s + upscale), or combo like 7+10 / 7+seedvr2." % def_key,
-                    "  Подсказка: введите 1..7 (fit), 8..10 (fit=%s + upscale), или пару 7+10 / 7+seedvr2." % def_key,
-                ))
-            while True:
-                try:
-                    fit_raw = input(_tr(
-                        lang,
-                        "Fit choice [1..10 or combo, Enter=%s]: " % def_key,
-                        "Режим вписывания [1..10 или пара, Enter=%s]: " % def_key,
-                    )).strip().lower()
-                except EOFError:
-                    eof_hit = True
+                    "Fit choice [1..10 or combo, Enter=%s]: " % def_key,
+                    "Режим вписывания [1..10 или пара, Enter=%s]: " % def_key,
+                )).strip().lower()
+            except EOFError:
+                eof_hit = True
+                break
+            except KeyboardInterrupt:
+                raise SystemExit(_tr(lang, "Aborted by user", "Прервано пользователем"))
+            prompted_any = True
+            if fit_raw == "":
+                fit_raw = def_key
+            parts = [pt for pt in re.split(r"[\s+,/]+", fit_raw) if pt]
+            if len(parts) == 1:
+                if _apply_fit_token(parts[0]):
                     break
-                except KeyboardInterrupt:
-                    raise SystemExit(_tr(lang, "Aborted by user", "Прервано пользователем"))
-                if fit_raw == "":
-                    fit_raw = def_key
-                parts = [pt for pt in re.split(r"[\s+,/]+", fit_raw) if pt]
-                if len(parts) == 1:
-                    if _apply_fit_token(parts[0]):
-                        break
-                    if show_up_section and _apply_upscale_token(parts[0], allow_short_nums=False):
-                        _apply_fit_token(def_key)
-                        upscale_chosen_in_fit = True
-                        print(_tr(
-                            lang,
-                            "  -> fit=%s, upscale=%s" % (args.fit, args.upscale),
-                            "  -> fit=%s, upscale=%s" % (args.fit, args.upscale),
-                        ))
-                        break
-                elif len(parts) == 2 and show_up_section:
-                    if _apply_fit_token(parts[0]) and _apply_upscale_token(parts[1], allow_short_nums=True):
-                        upscale_chosen_in_fit = True
-                        break
-                    if _apply_upscale_token(parts[0], allow_short_nums=False) and _apply_fit_token(parts[1]):
-                        upscale_chosen_in_fit = True
-                        break
-                print(_tr(
-                    lang,
-                    "  Enter 1..7 (fit), 8..10 (upscale), or combo like 7+10 / stretch+seedvr2.",
-                    "  Введите 1..7 (fit), 8..10 (upscale) или пару вроде 7+10 / stretch+seedvr2.",
-                ))
+                if show_up_section and _apply_upscale_token(parts[0], allow_short_nums=False):
+                    _apply_fit_token(def_key)
+                    upscale_chosen_in_fit = True
+                    print(_tr(
+                        lang,
+                        "  -> fit=%s, upscale=%s" % (args.fit, args.upscale),
+                        "  -> fit=%s, upscale=%s" % (args.fit, args.upscale),
+                    ))
+                    break
+            elif len(parts) == 2 and show_up_section:
+                if _apply_fit_token(parts[0]) and _apply_upscale_token(parts[1], allow_short_nums=True):
+                    upscale_chosen_in_fit = True
+                    break
+                if _apply_upscale_token(parts[0], allow_short_nums=False) and _apply_fit_token(parts[1]):
+                    upscale_chosen_in_fit = True
+                    break
+            print(_tr(
+                lang,
+                "  Enter 1..7 (fit), 8..10 (upscale), or combo like 7+10 / stretch+seedvr2.",
+                "  Введите 1..7 (fit), 8..10 (upscale) или пару вроде 7+10 / stretch+seedvr2.",
+            ))
 
-        if (
-            upscale_candidates
-            and not eof_hit
-            and not upscale_chosen_in_fit
-            and not getattr(args, "_upscale_explicit", False)
-        ):
-            max_up_scale = max(
-                max(width / float(max(1, rw)), height / float(max(1, rh)))
-                for (rw, rh) in upscale_candidates
-            )
-            def_up = "seedvr2" if max_up_scale >= 1.25 else "cpu_cas"
-            min_cw = min(rw for (rw, _rh) in upscale_candidates)
-            min_ch = min(rh for (_rw, rh) in upscale_candidates)
-            print("")
-            print(_tr(
-                lang,
-                "Some clips are smaller than %dx%d (from %dx%d, up to %.2fx) -> choose upscale method:"
-                % (width, height, min_cw, min_ch, max_up_scale),
-                "Часть роликов меньше %dx%d (от %dx%d, до %.2fx) -> выберите способ апскейла:"
-                % (width, height, min_cw, min_ch, max_up_scale),
-            ))
-            print(_tr(
-                lang,
-                "  1) cpu      - Lanczos scaling on CPU (fast, no GPU)",
-                "  1) cpu      - масштабирование Lanczos на CPU (быстро, без GPU)",
-            ))
-            print(_tr(
-                lang,
-                "  2) cpu_cas  - Lanczos on CPU + adaptive CAS sharpen (fast, no GPU)%s"
-                % (" [default]" if def_up == "cpu_cas" else ""),
-                "  2) cpu_cas  - Lanczos на CPU + резкость CAS (быстро, без GPU)%s"
-                % (" [по умолч.]" if def_up == "cpu_cas" else ""),
-            ))
-            print(_tr(
-                lang,
-                "  3) seedvr2  - AI SeedVR2 (3B fp8 offload) + built-in RCAS via ComfyUI%s"
-                % (" [default]" if def_up == "seedvr2" else ""),
-                "  3) seedvr2  - нейросеть SeedVR2 (3B fp8 offload) + встроенный RCAS в ComfyUI%s"
-                % (" [по умолч.]" if def_up == "seedvr2" else ""),
-            ))
-            while True:
-                try:
-                    up_raw = input(_tr(
-                        lang,
-                        "Upscale choice [1..3 or name, Enter=%s]: " % def_up,
-                        "Способ апскейла [1..3 или имя, Enter=%s]: " % def_up,
-                    )).strip().lower()
-                except EOFError:
-                    eof_hit = True
-                    break
-                except KeyboardInterrupt:
-                    raise SystemExit(_tr(lang, "Aborted by user", "Прервано пользователем"))
-                if up_raw == "":
-                    up_raw = def_up
-                if up_raw in ("1", "cpu"):
-                    args.upscale = "cpu"
-                    break
-                if up_raw in ("2", "cpu_cas", "cas"):
-                    args.upscale = "cpu_cas"
-                    break
-                if up_raw in ("3", "seedvr2", "gpu"):
-                    args.upscale = "seedvr2"
-                    if not getattr(args, "upscale_workflow", None):
-                        args.upscale_workflow = os.path.join(here, "seedvr2_upscale_offload_api.json")
-                    break
-                print(_tr(
-                    lang,
-                    "  Enter 1..3 or cpu / cpu_cas / seedvr2.",
-                    "  Введите 1..3 или cpu / cpu_cas / seedvr2.",
-                ))
-
-    if need_fps_prompt and not eof_hit:
+    if (
+        allow_up_prompts
+        and upscale_candidates
+        and not eof_hit
+        and not upscale_chosen_in_fit
+        and not getattr(args, "_upscale_explicit", False)
+    ):
+        max_up_scale = max(
+            max(width / float(max(1, rw)), height / float(max(1, rh)))
+            for (rw, rh) in upscale_candidates
+        )
+        def_up = "seedvr2" if max_up_scale >= 1.25 else "cpu_cas"
+        min_cw = min(rw for (rw, _rh) in upscale_candidates)
+        min_ch = min(rh for (_rw, rh) in upscale_candidates)
         print("")
         print(_tr(
             lang,
-            "Clip FPS values differ -> choose target output FPS:",
-            "Частота кадров (FPS) роликов различается -> выберите итоговый FPS:",
+            "Some clips are smaller than %dx%d (from %dx%d, up to %.2fx) -> choose upscale method:"
+            % (width, height, min_cw, min_ch, max_up_scale),
+            "Часть роликов меньше %dx%d (от %dx%d, до %.2fx) -> выберите способ апскейла:"
+            % (width, height, min_cw, min_ch, max_up_scale),
         ))
+        print(_tr(
+            lang,
+            "  1) cpu      - Lanczos scaling on CPU (fast, no GPU)",
+            "  1) cpu      - масштабирование Lanczos на CPU (быстро, без GPU)",
+        ))
+        print(_tr(
+            lang,
+            "  2) cpu_cas  - Lanczos on CPU + adaptive CAS sharpen (fast, no GPU)%s"
+            % (" [default]" if def_up == "cpu_cas" else ""),
+            "  2) cpu_cas  - Lanczos на CPU + резкость CAS (быстро, без GPU)%s"
+            % (" [по умолч.]" if def_up == "cpu_cas" else ""),
+        ))
+        print(_tr(
+            lang,
+            "  3) seedvr2  - AI SeedVR2 (3B fp8 offload) + built-in RCAS via ComfyUI%s"
+            % (" [default]" if def_up == "seedvr2" else ""),
+            "  3) seedvr2  - нейросеть SeedVR2 (3B fp8 offload) + встроенный RCAS в ComfyUI%s"
+            % (" [по умолч.]" if def_up == "seedvr2" else ""),
+        ))
+        while True:
+            try:
+                up_raw = input(_tr(
+                    lang,
+                    "Upscale choice [1..3 or name, Enter=%s]: " % def_up,
+                    "Способ апскейла [1..3 или имя, Enter=%s]: " % def_up,
+                )).strip().lower()
+            except EOFError:
+                eof_hit = True
+                break
+            except KeyboardInterrupt:
+                raise SystemExit(_tr(lang, "Aborted by user", "Прервано пользователем"))
+            prompted_any = True
+            if up_raw == "":
+                up_raw = def_up
+            if up_raw in ("1", "cpu"):
+                args.upscale = "cpu"
+                break
+            if up_raw in ("2", "cpu_cas", "cas"):
+                args.upscale = "cpu_cas"
+                break
+            if up_raw in ("3", "seedvr2", "gpu"):
+                args.upscale = "seedvr2"
+                if not getattr(args, "upscale_workflow", None):
+                    args.upscale_workflow = os.path.join(here, "seedvr2_upscale_offload_api.json")
+                break
+            print(_tr(
+                lang,
+                "  Enter 1..3 or cpu / cpu_cas / seedvr2.",
+                "  Введите 1..3 или cpu / cpu_cas / seedvr2.",
+            ))
+    if need_fps_prompt and not eof_hit:
+        print("")
+        if len(ordered_fps) > 1:
+            print(_tr(
+                lang,
+                "Clip FPS values differ -> choose target output FPS:",
+                "Частота кадров (FPS) роликов различается -> выберите итоговый FPS:",
+            ))
+        else:
+            print(_tr(
+                lang,
+                "Target output FPS (all clips %s fps):" % _format_fps_token(def_fps),
+                "Итоговый FPS (все ролики %s fps):" % _format_fps_token(def_fps),
+            ))
         min_f = min(ordered_fps)
         max_f = max(ordered_fps)
         for idx, fv in enumerate(ordered_fps, 1):
@@ -4514,67 +4584,70 @@ def prompt_target_format(infos, args, here, lang="en", force_dialog=False, force
                 "  Неверный ввод. Введите 1..%d, число FPS (1..240) или нажмите Enter." % len(ordered_fps),
             ))
 
-        if not eof_hit and not getattr(args, "_interp_explicit", False) and fps > min_f + 0.01:
-            print(_tr(
-                lang,
-                "Target %s fps exceeds %s fps -> choose FPS upsampling method:"
-                % (_format_fps_token(fps), _format_fps_token(min_f)),
-                "Целевой %s fps выше %s fps -> выберите способ повышения FPS:"
-                % (_format_fps_token(fps), _format_fps_token(min_f)),
-            ))
-            print(_tr(
-                lang,
-                "  1) dup          - fast frame duplication (default)",
-                "  1) dup          - дублирование кадров, быстро (по умолчанию)",
-            ))
-            print(_tr(
-                lang,
-                "  2) minterpolate - smooth CPU motion interpolation (slower)",
-                "  2) minterpolate - плавная интерполяция на CPU (медленнее)",
-            ))
-            print(_tr(
-                lang,
-                "  3) rife         - neural RIFE interpolation via ComfyUI (fast)",
-                "  3) rife         - нейросеть RIFE через ComfyUI (быстрее)",
-            ))
-            print(_tr(
-                lang,
-                "  4) film         - neural Google FILM interpolation via ComfyUI (slower, high quality)",
-                "  4) film         - нейросеть Google FILM через ComfyUI (медленнее, выше качество)",
-            ))
-            while True:
-                try:
-                    iraw = input(_tr(lang, "FPS interpolation [1..4, Enter=dup]: ",
-                                     "Интерполяция FPS [1..4, Enter=dup]: ")).strip().lower()
-                except EOFError:
-                    eof_hit = True
-                    break
-                except KeyboardInterrupt:
-                    raise SystemExit(_tr(lang, "Aborted by user", "Прервано пользователем"))
-                if iraw in ("", "1", "dup"):
-                    args.interp = "dup"
-                    break
-                if iraw in ("2", "minterpolate", "cpu"):
-                    args.interp = "minterpolate"
-                    break
-                if iraw in ("3", "rife"):
-                    args.interp = "rife"
-                    if not getattr(args, "fps_workflow", None):
-                        args.fps_workflow = os.path.join(here, "rife_fps_api.json")
-                    break
-                if iraw in ("4", "film"):
-                    args.interp = "film"
-                    if not getattr(args, "fps_workflow", None):
-                        args.fps_workflow = os.path.join(here, "film_fps_api.json")
-                    break
-                print(_tr(lang, "  Enter 1 (dup), 2 (minterpolate), 3 (rife), or 4 (film).",
-                          "  Введите 1 (dup), 2 (minterpolate), 3 (rife) или 4 (film)."))
+    min_f_for_interp = min(ordered_fps) if ordered_fps else def_fps
+    if (need_fps_prompt or need_explicit_interp) and not eof_hit and not getattr(args, "_interp_explicit", False) and fps > min_f_for_interp + 0.01:
+        min_f = min_f_for_interp
+        print(_tr(
+            lang,
+            "Target %s fps exceeds %s fps -> choose FPS upsampling method:"
+            % (_format_fps_token(fps), _format_fps_token(min_f)),
+            "Целевой %s fps выше %s fps -> выберите способ повышения FPS:"
+            % (_format_fps_token(fps), _format_fps_token(min_f)),
+        ))
+        print(_tr(
+            lang,
+            "  1) dup          - fast frame duplication (default)",
+            "  1) dup          - дублирование кадров, быстро (по умолчанию)",
+        ))
+        print(_tr(
+            lang,
+            "  2) minterpolate - smooth CPU motion interpolation (slower)",
+            "  2) minterpolate - плавная интерполяция на CPU (медленнее)",
+        ))
+        print(_tr(
+            lang,
+            "  3) rife         - neural RIFE interpolation via ComfyUI (fast)",
+            "  3) rife         - нейросеть RIFE через ComfyUI (быстрее)",
+        ))
+        print(_tr(
+            lang,
+            "  4) film         - neural Google FILM interpolation via ComfyUI (slower, high quality)",
+            "  4) film         - нейросеть Google FILM через ComfyUI (медленнее, выше качество)",
+        ))
+        while True:
+            try:
+                iraw = input(_tr(lang, "FPS interpolation [1..4, Enter=dup]: ",
+                                 "Интерполяция FPS [1..4, Enter=dup]: ")).strip().lower()
+            except EOFError:
+                eof_hit = True
+                break
+            except KeyboardInterrupt:
+                raise SystemExit(_tr(lang, "Aborted by user", "Прервано пользователем"))
+            prompted_any = True
+            if iraw in ("", "1", "dup"):
+                args.interp = "dup"
+                break
+            if iraw in ("2", "minterpolate", "cpu"):
+                args.interp = "minterpolate"
+                break
+            if iraw in ("3", "rife"):
+                args.interp = "rife"
+                if not getattr(args, "fps_workflow", None):
+                    args.fps_workflow = os.path.join(here, "rife_fps_api.json")
+                break
+            if iraw in ("4", "film"):
+                args.interp = "film"
+                if not getattr(args, "fps_workflow", None):
+                    args.fps_workflow = os.path.join(here, "film_fps_api.json")
+                break
+            print(_tr(lang, "  Enter 1 (dup), 2 (minterpolate), 3 (rife), or 4 (film).",
+                      "  Введите 1 (dup), 2 (minterpolate), 3 (rife) или 4 (film)."))
 
     if prompted_any and not eof_hit:
         replay = []
-        if need_res_prompt:
+        if need_res_prompt or aspect_differs or downscale_any:
             replay.extend(["--width", str(width), "--height", str(height)])
-            if aspect_differs:
+            if aspect_differs or downscale_any:
                 replay.extend(["--fit", args.fit])
                 if args.fit == "crop":
                     replay.extend(["--crop-anchor", getattr(args, "crop_anchor", "center")])
@@ -4696,38 +4769,61 @@ def prompt_upscale_dialog(infos, args, here, lang="en"):
     """Удобный диалог настройки режима upscale (разрешение, способ расширения и/или обрезки fit)."""
     ref_w = int(infos[0].get("width") or 720)
     ref_h = int(infos[0].get("height") or 1280)
-    def_w, def_h = _default_upscale_size(ref_w, ref_h)
-    width = getattr(args, "width", None) or def_w
-    height = getattr(args, "height", None) or def_h
+    if getattr(args, "width", None) or getattr(args, "height", None):
+        width, height = _upscale_target_for_clip(ref_w, ref_h, args)
+    else:
+        width, height = _default_upscale_size(ref_w, ref_h)
+
+    need_wh = not (getattr(args, "_width_explicit", False) and getattr(args, "_height_explicit", False))
+    pre_smaller = any((i.get("width") or 0) < width or (i.get("height") or 0) < height for i in infos)
+    pre_stats = [_clip_fit_stats(int(i.get("width") or ref_w), int(i.get("height") or ref_h), width, height) for i in infos]
+    pre_aspect_diff = any(st["pad_gap"] >= 2 for st in pre_stats)
+    pre_downscale = any((int(i.get("width") or 0) > width or int(i.get("height") or 0) > height) for i in infos)
+    pre_need_up = pre_smaller and not getattr(args, "_upscale_explicit", False)
+    pre_need_fit = (pre_aspect_diff or pre_downscale) and not getattr(args, "_fit_explicit", False) and not getattr(args, "_crop_anchor_explicit", False)
+    if not (need_wh or pre_need_up or pre_need_fit):
+        args.width = width
+        args.height = height
+        return width, height
 
     print("")
     if len(infos) == 1:
         print(_tr(
             lang,
-            "=== Upscale settings (%s: %dx%d) ===" % (infos[0]["name"], ref_w, ref_h),
-            "=== Настройки upscale (%s: %dx%d) ===" % (infos[0]["name"], ref_w, ref_h),
+            "=== Upscale / Resize settings (%s: %dx%d) ===" % (infos[0]["name"], ref_w, ref_h),
+            "=== Настройки upscale / размера (%s: %dx%d) ===" % (infos[0]["name"], ref_w, ref_h),
         ))
     else:
         sizes_txt = ", ".join("%dx%d" % s for s in sorted(set((i.get("width"), i.get("height")) for i in infos)))
         print(_tr(
             lang,
-            "=== Upscale batch (%d clips: %s) ===" % (len(infos), sizes_txt),
-            "=== Настройки upscale для папки (%d рол.: %s) ===" % (len(infos), sizes_txt),
+            "=== Upscale / Resize batch (%d clips: %s) ===" % (len(infos), sizes_txt),
+            "=== Настройки upscale / размера для папки (%d рол.: %s) ===" % (len(infos), sizes_txt),
         ))
 
     eof_hit = False
-    if not (getattr(args, "_width_explicit", False) and getattr(args, "_height_explicit", False)):
+    if need_wh:
         s1440 = 1440.0 / float(max(1, min(ref_w, ref_h)))
         cand_1440 = (max(16, int(round(ref_w * s1440 / 2.0)) * 2), max(16, int(round(ref_h * s1440 / 2.0)) * 2))
         cand_2x = (max(16, int(round(ref_w * 2.0 / 2.0)) * 2), max(16, int(round(ref_h * 2.0 / 2.0)) * 2))
-        print("  1) %dx%d (%s)" % (width, height, _tr(lang, "default", "по умолч.")))
-        print("  2) %dx%d (1440p)" % cand_1440)
-        print("  3) %dx%d (2x)" % cand_2x)
+        cands = []
+        seen_wh = set()
+        for wh, lbl in (
+            ((width, height), _tr(lang, "default", "по умолч.")),
+            (cand_1440, "1440p"),
+            (cand_2x, "2x"),
+        ):
+            if wh not in seen_wh:
+                seen_wh.add(wh)
+                cands.append((wh, lbl))
+        for idx_c, (wh, lbl) in enumerate(cands, 1):
+            print("  %d) %dx%d (%s)" % (idx_c, wh[0], wh[1], lbl))
+        max_opt = len(cands)
         while True:
             try:
                 raw = _input_with_prefill(
-                    _tr(lang, "Target WxH [1..3 or WxH, Enter=%dx%d]: " % (width, height),
-                        "Целевой WxH [1..3 или WxH, Enter=%dx%d]: " % (width, height)),
+                    _tr(lang, "Target WxH [1..%d or WxH, Enter=%dx%d]: " % (max_opt, width, height),
+                        "Целевой WxH [1..%d или WxH, Enter=%dx%d]: " % (max_opt, width, height)),
                     "%dx%d" % (width, height),
                 ).strip()
             except EOFError:
@@ -4735,20 +4831,17 @@ def prompt_upscale_dialog(infos, args, here, lang="en"):
                 break
             except KeyboardInterrupt:
                 raise SystemExit(_tr(lang, "Aborted by user", "Прервано пользователем"))
-            if raw in ("", "1"):
+            if raw == "":
                 break
-            if raw == "2":
-                width, height = cand_1440
-                break
-            if raw == "3":
-                width, height = cand_2x
+            if raw.isdigit() and 1 <= int(raw) <= max_opt:
+                width, height = cands[int(raw) - 1][0]
                 break
             parsed = _parse_wh_text(raw)
             if parsed:
                 width, height, _ = parsed
                 break
-            print(_tr(lang, "  Enter 1..3 or WxH (e.g. 1080x1920).",
-                      "  Введите 1..3 или WxH (напр. 1080x1920)."))
+            print(_tr(lang, "  Enter 1..%d or WxH (e.g. 1080x1920)." % max_opt,
+                      "  Введите 1..%d или WxH (напр. 1080x1920)." % max_opt))
 
     has_smaller_src = any((i.get("width") or 0) < width or (i.get("height") or 0) < height for i in infos)
     if not eof_hit and has_smaller_src and not getattr(args, "_upscale_explicit", False):
@@ -4780,16 +4873,30 @@ def prompt_upscale_dialog(infos, args, here, lang="en"):
     stats_list = [_clip_fit_stats(int(i.get("width") or ref_w), int(i.get("height") or ref_h), width, height) for i in infos]
     aspect_diff = any(st["pad_gap"] >= 2 for st in stats_list)
     downscale_any = any((int(i.get("width") or 0) > width or int(i.get("height") or 0) > height) for i in infos)
-    if not eof_hit and (aspect_diff or downscale_any) and not getattr(args, "_fit_explicit", False):
-        print(_tr(lang, "Target aspect/size fit:", "Способ вписывания / обрезки (fit):"))
+    if (
+        not eof_hit
+        and (aspect_diff or downscale_any)
+        and not getattr(args, "_fit_explicit", False)
+        and not getattr(args, "_crop_anchor_explicit", False)
+    ):
+        if aspect_diff:
+            print(_tr(lang, "Target aspect/size fit:", "Способ вписывания / обрезки (fit):"))
+        else:
+            print(_tr(
+                lang,
+                "Target aspect/size fit (%dx%d < input):" % (width, height),
+                "Способ уменьшения / вписывания (fit) в %dx%d:" % (width, height),
+            ))
         print(_tr(lang, "  1) crop center  2) crop top  3) crop bottom", "  1) обрезка центр  2) обрезка верх  3) обрезка низ"))
         print(_tr(lang, "  4) pad (bars)   5) blur      6) stretch", "  4) поля (pad)     5) размытие     6) растяжение"))
-        if has_smaller_src:
+        allow_outpaint = has_smaller_src and aspect_diff
+        if allow_outpaint:
             print(_tr(lang, "  7) outpaint (ProPainter AI)", "  7) outpaint (дорисовка краёв ИИ)"))
+        max_fit_num = 7 if allow_outpaint else 6
         while True:
             try:
-                fraw = input(_tr(lang, "Fit [1..7, Enter=%s]: " % args.fit,
-                                 "Способ fit [1..7, Enter=%s]: " % args.fit)).strip().lower()
+                fraw = input(_tr(lang, "Fit [1..%d, Enter=%s]: " % (max_fit_num, args.fit),
+                                 "Способ fit [1..%d, Enter=%s]: " % (max_fit_num, args.fit))).strip().lower()
             except EOFError:
                 eof_hit = True
                 break
@@ -4809,14 +4916,13 @@ def prompt_upscale_dialog(infos, args, here, lang="en"):
                 args.fit = "blur"; break
             if fraw in ("6", "stretch"):
                 args.fit = "stretch"; break
-            if fraw in ("7", "outpaint") and has_smaller_src:
+            if fraw in ("7", "outpaint") and allow_outpaint:
                 args.fit = "outpaint"; break
             print(_tr(lang, "  Invalid fit choice.", "  Некорректный выбор fit."))
 
     args.width = width
     args.height = height
     return width, height
-
 
 def prompt_fps_dialog(infos, args, here, lang="en"):
     """Удобный диалог настройки режима fps (целевой FPS и метод интерполяции)."""
@@ -4825,6 +4931,12 @@ def prompt_fps_dialog(infos, args, here, lang="en"):
     def_fps = float(args.fps) if getattr(args, "fps", None) else (48.0 if abs(min_src_fps - 24.0) < 1.0 else max(30.0, round(min_src_fps * 2.0, 2)))
     def_tok = _format_fps_token(def_fps)
     fps = float(args.fps) if getattr(args, "fps", None) else def_fps
+
+    need_fps_val = not getattr(args, "_fps_explicit", False)
+    need_fps_interp = (fps > min_src_fps + 0.01) and not getattr(args, "_interp_explicit", False)
+    if not need_fps_val and not need_fps_interp:
+        args.fps = fps
+        return fps
 
     print("")
     if len(infos) == 1:
@@ -4945,6 +5057,7 @@ def prompt_join_seam_dialog(args, here, lang="en"):
             break
         if raw in ("4", "manual"):
             args.mode = "manual"
+            args.manual = True
             break
         if raw in ("5", "xfade"):
             args.mode = "xfade"
@@ -7460,7 +7573,19 @@ def join(args):
     if not infos:
         raise SystemExit(_msg("no clips to join", "нечего собирать"))
 
-    is_dialog = bool(getattr(args, "dialog", False)) and not bool(getattr(args, "auto", False))
+    is_manual_req = (
+        getattr(args, "mode", "auto") == "manual"
+        or bool(getattr(args, "manual", False))
+        or bool(getattr(args, "interactive", False))
+    )
+    is_dialog = not bool(getattr(args, "auto", False)) and (
+        bool(getattr(args, "dialog", False))
+        or (
+            sys.stdin.isatty()
+            and not bool(getattr(args, "overwrite", False))
+            and not is_manual_req
+        )
+    )
     if is_dialog and not getattr(args, "out", None) and not getattr(args, "out_dir", None):
         chosen_o, _ = _prompt_output_path_or_dir(None, lang=lang, is_dir=False)
         if chosen_o:
@@ -8101,7 +8226,19 @@ def smooth(args):
         ))
     paths = collect_clips(args.input_dir, [args.input] if isinstance(args.input, str) else args.input, args.pattern)
 
-    is_dialog = bool(getattr(args, "dialog", False)) and not bool(getattr(args, "auto", False))
+    is_manual_sm = (
+        getattr(args, "mode", "auto") == "manual"
+        or bool(getattr(args, "manual", False))
+        or bool(getattr(args, "interactive", False))
+    )
+    is_dialog = not bool(getattr(args, "auto", False)) and (
+        bool(getattr(args, "dialog", False))
+        or (
+            sys.stdin.isatty()
+            and not bool(getattr(args, "overwrite", False))
+            and not is_manual_sm
+        )
+    )
     if is_dialog:
         prompt_smooth_dialog(args, here, lang=lang)
         if len(paths) == 1 and not getattr(args, "out", None) and not getattr(args, "out_dir", None):
@@ -8313,17 +8450,40 @@ def upscale(args):
             info["duration"] = info["frames"] / info["fps"]
         infos.append(info)
 
-    is_dialog = bool(getattr(args, "dialog", False)) and not bool(getattr(args, "auto", False))
+    missing_size = not (getattr(args, "_width_explicit", False) or getattr(args, "_height_explicit", False))
+    need_fit_prompt = False
+    if (
+        not missing_size
+        and not getattr(args, "_fit_explicit", False)
+        and not getattr(args, "_crop_anchor_explicit", False)
+        and not getattr(args, "overwrite", False)
+    ):
+        for inf in infos:
+            sw0 = int(inf.get("width") or 720)
+            sh0 = int(inf.get("height") or 1280)
+            tw0, th0 = _upscale_target_for_clip(sw0, sh0, args)
+            st0 = _clip_fit_stats(sw0, sh0, tw0, th0)
+            if sw0 > tw0 or sh0 > th0 or st0["pad_gap"] >= 2:
+                need_fit_prompt = True
+                break
+    is_dialog = not bool(getattr(args, "auto", False)) and (
+        bool(getattr(args, "dialog", False))
+        or sys.stdin.isatty()
+        or missing_size
+        or need_fit_prompt
+    )
     if is_dialog:
         prompt_upscale_dialog(infos, args, here, lang=lang)
-        if len(infos) == 1 and not getattr(args, "out", None) and not getattr(args, "out_dir", None):
-            chosen_o, _ = _prompt_output_path_or_dir(None, lang=lang, is_dir=False)
-            if chosen_o:
-                args.out = chosen_o
-        elif len(infos) >= 2 and not getattr(args, "out_dir", None):
-            chosen_d, _ = _prompt_output_path_or_dir(None, lang=lang, is_dir=True)
-            if chosen_d:
-                args.out_dir = chosen_d
+        ask_out_prompt = bool(getattr(args, "dialog", False)) or sys.stdin.isatty()
+        if ask_out_prompt:
+            if len(infos) == 1 and not getattr(args, "out", None) and not getattr(args, "out_dir", None):
+                chosen_o, _ = _prompt_output_path_or_dir(None, lang=lang, is_dir=False)
+                if chosen_o:
+                    args.out = chosen_o
+            elif len(infos) >= 2 and not getattr(args, "out_dir", None):
+                chosen_d, _ = _prompt_output_path_or_dir(None, lang=lang, is_dir=True)
+                if chosen_d:
+                    args.out_dir = chosen_d
 
     any_needs_upscale = any(
         ((i.get("width") or 720) < _upscale_target_for_clip(i.get("width") or 720, i.get("height") or 1280, args)[0]
@@ -8523,17 +8683,32 @@ def fps(args):
             info["duration"] = info["frames"] / info["fps"]
         infos.append(info)
 
-    is_dialog = bool(getattr(args, "dialog", False)) and not bool(getattr(args, "auto", False))
+    missing_fps = not getattr(args, "_fps_explicit", False)
+    min_src_fps = min(float(i.get("fps") or 24.0) for i in infos) if infos else 24.0
+    need_interp_prompt = (
+        not missing_fps
+        and float(args.fps) > min_src_fps + 0.01
+        and not getattr(args, "_interp_explicit", False)
+        and not getattr(args, "overwrite", False)
+    )
+    is_dialog = not bool(getattr(args, "auto", False)) and (
+        bool(getattr(args, "dialog", False))
+        or sys.stdin.isatty()
+        or missing_fps
+        or need_interp_prompt
+    )
     if is_dialog:
         prompt_fps_dialog(infos, args, here, lang=lang)
-        if len(infos) == 1 and not getattr(args, "out", None) and not getattr(args, "out_dir", None):
-            chosen_o, _ = _prompt_output_path_or_dir(None, lang=lang, is_dir=False)
-            if chosen_o:
-                args.out = chosen_o
-        elif len(infos) >= 2 and not getattr(args, "out_dir", None):
-            chosen_d, _ = _prompt_output_path_or_dir(None, lang=lang, is_dir=True)
-            if chosen_d:
-                args.out_dir = chosen_d
+        ask_out_prompt = bool(getattr(args, "dialog", False)) or sys.stdin.isatty()
+        if ask_out_prompt:
+            if len(infos) == 1 and not getattr(args, "out", None) and not getattr(args, "out_dir", None):
+                chosen_o, _ = _prompt_output_path_or_dir(None, lang=lang, is_dir=False)
+                if chosen_o:
+                    args.out = chosen_o
+            elif len(infos) >= 2 and not getattr(args, "out_dir", None):
+                chosen_d, _ = _prompt_output_path_or_dir(None, lang=lang, is_dir=True)
+                if chosen_d:
+                    args.out_dir = chosen_d
 
     if getattr(args, "fps", None) is None:
         max_f = max(float(i.get("fps") or 24.0) for i in infos)
@@ -8729,11 +8904,11 @@ def main(argv=None):
             "2. JOINING MULTIPLE VIDEOS INTO ONE FILE:\n"
             "  join     Normalize and join multiple clips into one output file\n"
             "  analyze  Inspect clips, metrics, and seam plan without encoding\n\n"
-            "JOIN MODES & INTERACTION:\n"
+            "JOIN MODES & INTERACTION (without --auto, interactive parameter dialog opens by default):\n"
             "  --auto               Automatic execution without parameter dialogs\n"
-            "  --dialog             Auto + convenient dialog (join includes Format, Seams, and Audio sections)\n"
-            "  --mode manual / --manual  Unique manual video + audio choice on EVERY seam pair\n"
-            "  --mode {auto,manual,exact,xfade,cut,dip}  Join strategy (default: auto)\n\n"
+            "  --dialog             Interactive setup dialog (join includes Format, Seams, and Audio sections)\n"
+            "  --manual             Unique manual video + audio choice on EVERY seam pair (join / smooth)\n"
+            "  --mode {auto,exact,xfade,cut,dip}  Join seam strategy (default: auto)\n\n"
             "OUTPUT FOLDERS & REPLAY:\n"
             "  --out FILE           Output file (single video / join)\n"
             "  --out-dir DIR        Output directory for batch processing (if omitted, creates join_video_<N>)\n"
@@ -8745,10 +8920,10 @@ def main(argv=None):
             "EXAMPLES:\n"
             "  python3 join_clips.py --input-dir clips                  (opens Action Dialog)\n"
             "  python3 join_clips.py smooth --input-dir clips --dialog  (batch smooth -> join_video_1/)\n"
-            "  python3 join_clips.py upscale --input-dir clips --width 1080 --height 1920 --auto\n"
-            "  python3 join_clips.py fps --input video.mp4 --fps 48 --interp rife\n"
+            "  python3 join_clips.py upscale --input video.mp4          (prompts WxH, method, and fit)\n"
+            "  python3 join_clips.py fps --input video.mp4 --fps 48 --interp rife --auto\n"
             "  python3 join_clips.py join --input-dir clips --dialog   (includes Audio section)\n"
-            "  python3 join_clips.py join --input-dir clips --mode manual\n\n"
+            "  python3 join_clips.py join --input-dir clips --manual   (per-seam manual setup)\n\n"
             "Detailed subcommand help:\n"
             "  python3 join_clips.py <smooth|upscale|fps|join|analyze> --help",
 
@@ -8759,11 +8934,11 @@ def main(argv=None):
             "2. СКЛЕЙКА НЕСКОЛЬКИХ ВИДЕО В ОДИН ФАЙЛ:\n"
             "  join     Нормализация и склейка роликов в один итоговый файл\n"
             "  analyze  Анализ роликов и предпросмотр плана стыков без перекодирования\n\n"
-            "РЕЖИМЫ СБОРКИ И ДИАЛОГИ:\n"
+            "РЕЖИМЫ СБОРКИ И ДИАЛОГИ (без --auto диалог параметров открывается по умолчанию):\n"
             "  --auto               Автоматический режим без диалогов параметров\n"
-            "  --dialog             Авто + диалог выбора параметров (в join включает раздел Audio)\n"
-            "  --mode manual / --manual  Уникальная настройка видео и звука для КАЖДОГО стыка\n"
-            "  --mode {auto,manual,exact,xfade,cut,dip}  Стратегия склейки (по умолчанию: auto)\n\n"
+            "  --dialog             Удобный диалог выбора параметров (в join включает раздел Audio)\n"
+            "  --manual             Уникальная настройка видео и звука для КАЖДОГО стыка (join / smooth)\n"
+            "  --mode {auto,exact,xfade,cut,dip}  Стратегия склейки стыков (по умолчанию: auto)\n\n"
             "ВЫВОД И АУДИО-ПАРАМЕТРЫ:\n"
             "  --out FILE           Итоговый файл (для 1 ролика или join)\n"
             "  --out-dir DIR        Папка вывода при пакетной обработке (по умолч. создаёт join_video_<N>)\n"
@@ -8775,10 +8950,10 @@ def main(argv=None):
             "ПРИМЕРЫ ЗАПУСКА:\n"
             "  python join_clips.py --input-dir clips                  (меню выбора действия)\n"
             "  python join_clips.py smooth --input-dir clips --dialog  (пакетный smooth -> join_video_1/)\n"
-            "  python join_clips.py upscale --input-dir clips --width 1080 --height 1920 --auto\n"
-            "  python join_clips.py fps --input video.mp4 --fps 48 --interp rife\n"
+            "  python join_clips.py upscale --input video.mp4          (запросит WxH, метод и fit)\n"
+            "  python join_clips.py fps --input video.mp4 --fps 48 --interp rife --auto\n"
             "  python join_clips.py join --input-dir clips --dialog   (с отдельным разделом Audio)\n"
-            "  python join_clips.py join --input-dir clips --mode manual\n\n"
+            "  python join_clips.py join --input-dir clips --manual   (постыковый ручной режим)\n\n"
             "Подробная справка по подкоманде:\n"
             "  python join_clips.py <smooth|upscale|fps|join|analyze> --help",
         ),
@@ -8883,7 +9058,7 @@ def main(argv=None):
                    "Порог средней яркости чёрного кадра"),
         )
 
-    def add_interaction_args(p):
+    def add_interaction_args(p, allow_manual=True):
         p.add_argument(
             "--auto",
             action="store_true",
@@ -8897,8 +9072,11 @@ def main(argv=None):
         p.add_argument(
             "--manual",
             action="store_true",
-            help=T("In join/smooth: per-seam manual mode; in upscale/fps: open parameter dialog",
-                   "Для join/smooth: ручной выбор по каждому стыку; для upscale/fps: диалог параметров"),
+            help=(
+                T("Per-seam manual mode (choose unique video + audio on every seam)",
+                  "Ручной выбор видео и звука для каждого стыка отдельно")
+                if allow_manual else argparse.SUPPRESS
+            ),
         )
 
     def add_seam_args(p):
@@ -9019,7 +9197,7 @@ def main(argv=None):
     add_seam_args(ps)
     add_audio_args(ps, include_override=True)
     ps.add_argument("--mode", choices=["auto", "manual"], default="auto",
-                    help=T("Smooth mode: auto or manual per jump", "Режим smooth: auto или manual по скачкам"))
+                    help=argparse.SUPPRESS)
     ps.add_argument("-i", "--interactive", action="store_true",
                     help=T("Interactive Q&A for each detected jump", "Интерактивный выбор на каждом скачке"))
     ps.add_argument("--min-gap", type=int, default=None,
@@ -9035,7 +9213,7 @@ def main(argv=None):
                       "Строгий режим: изменение разрешения 1 ролика или папки с сохранением FPS каждого файла"),
     )
     add_io_args(pu)
-    add_interaction_args(pu)
+    add_interaction_args(pu, allow_manual=False)
     add_upscale_args(pu, default_upscale="seedvr2")
     pu.set_defaults(func=upscale)
 
@@ -9047,7 +9225,7 @@ def main(argv=None):
                       "Строгий режим: изменение FPS 1 ролика или папки с сохранением разрешения каждого файла"),
     )
     add_io_args(pf)
-    add_interaction_args(pf)
+    add_interaction_args(pf, allow_manual=False)
     add_fps_args(pf, default_interp="rife", include_fps_pick=False)
     pf.set_defaults(func=fps)
 
@@ -9059,14 +9237,14 @@ def main(argv=None):
                       "Нормализация и склейка роликов в один файл"),
     )
     add_io_args(pj)
-    add_interaction_args(pj)
+    add_interaction_args(pj, allow_manual=True)
     add_seam_args(pj)
     add_audio_args(pj, include_override=True)
     add_upscale_args(pj, default_upscale="cpu")
     add_fps_args(pj, default_interp="dup", include_fps_pick=True)
     pj.add_argument("--mode", choices=["auto", "manual", "exact", "xfade", "cut", "dip"], default="auto",
-                    help=T("Join mode: auto (default), manual (per-seam Q&A), exact, xfade, cut, dip",
-                           "Режим склейки: auto (по умолч.), manual (ручной по каждому стыку), exact, xfade, cut, dip"))
+                    help=T("Join seam strategy: auto (default), exact, xfade, cut, dip (use --manual for per-seam review)",
+                           "Стратегия склейки: auto (по умолч.), exact, xfade, cut, dip (для ручного выбора используйте --manual)"))
     pj.add_argument("-i", "--interactive", action="store_true",
                     help=T("Per-seam Q&A (keeps format unless sizes/FPS differ)",
                            "Пошаговый опрос на каждом стыке"))
