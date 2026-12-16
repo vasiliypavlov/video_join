@@ -1534,6 +1534,129 @@ def comfy_cancel_job(comfy_url=None, pids=None, timeout=2.5, announce=False):
     return sent
 
 
+def is_cuda_oom_error(exc):
+    """Определяет ошибку нехватки видеопамяти (CUDA / Torch out-of-memory)."""
+    msg = str(exc or "").lower()
+    return (
+        "out of memory" in msg
+        or "allocation on device" in msg
+        or "cuda out of memory" in msg
+        or "outofmemoryerror" in msg
+        or "oom" == getattr(exc, "reason", None)
+    )
+
+
+def comfy_free_memory(comfy_url, unload_models=True, free_memory=True, timeout=8.0):
+    """Просит ComfyUI выгрузить модели и очистить кэш CUDA VRAM (POST /free)."""
+    if not comfy_url:
+        return False
+    try:
+        comfy_post_ok(
+            comfy_url,
+            "/free",
+            {"unload_models": bool(unload_models), "free_memory": bool(free_memory)},
+            timeout=timeout,
+        )
+        return True
+    except Exception:
+        return False
+
+
+def comfy_get_vram_info(comfy_url, timeout=4.0):
+    """Возвращает {name, total_bytes, free_bytes, total_gb, free_gb} с GPU ComfyUI или None."""
+    if not comfy_url:
+        return None
+    try:
+        stats = comfy_get_json(comfy_url, "/system_stats", timeout=timeout)
+    except Exception:
+        return None
+    if not isinstance(stats, dict):
+        return None
+    devs = stats.get("devices")
+    if not isinstance(devs, list) or not devs:
+        return None
+    picked = None
+    for d in devs:
+        if not isinstance(d, dict):
+            continue
+        dtype = str(d.get("type") or "").lower()
+        dname = str(d.get("name") or "").lower()
+        if "cuda" in dtype or "cuda" in dname or "rtx" in dname or "gtx" in dname or "gpu" in dname:
+            picked = d
+            break
+    if picked is None:
+        picked = devs[0] if isinstance(devs[0], dict) else None
+    if not picked:
+        return None
+    vt = picked.get("vram_total") or picked.get("torch_vram_total") or 0
+    vf = picked.get("vram_free")
+    if vf is None:
+        vf = picked.get("torch_vram_free") or 0
+    try:
+        vt = int(vt)
+        vf = int(vf)
+    except (TypeError, ValueError):
+        return None
+    if vt <= 0:
+        return None
+    gib = float(1024 ** 3)
+    return {
+        "name": str(picked.get("name") or "GPU"),
+        "total_bytes": vt,
+        "free_bytes": max(0, vf),
+        "total_gb": round(vt / gib, 2),
+        "free_gb": round(max(0, vf) / gib, 2),
+    }
+
+
+def _scale_dims_to_max_side(w, h, max_side):
+    """Пропорционально уменьшает (w, h) до max_side (кратно 2)."""
+    w = int(w or 0)
+    h = int(h or 0)
+    if w <= 0 or h <= 0 or max(w, h) <= int(max_side):
+        return w, h
+    scale = float(max_side) / float(max(w, h))
+    nw = max(16, (int(round(w * scale)) // 2) * 2)
+    nh = max(16, (int(round(h * scale)) // 2) * 2)
+    return nw, nh
+
+
+def _patch_vfi_low_vram(prompt, mode="tight"):
+    """Настраивает параметры VFI-нод (FILM / RIFE) под экономию VRAM."""
+    changed = False
+    for _nid, spec in prompt.items():
+        if not isinstance(spec, dict):
+            continue
+        ct = spec.get("class_type")
+        ins = spec.setdefault("inputs", {})
+        if ct == "FILM VFI":
+            cur_cc = ins.get("clear_cache_after_n_frames", 10)
+            target_cc = 1 if mode == "oom_retry" else min(int(cur_cc or 10), 2)
+            if cur_cc != target_cc:
+                ins["clear_cache_after_n_frames"] = target_cc
+                changed = True
+        elif ct == "RIFE VFI":
+            cur_cc = ins.get("clear_cache_after_n_frames", 10)
+            target_cc = 1 if mode == "oom_retry" else min(int(cur_cc or 10), 2)
+            if cur_cc != target_cc:
+                ins["clear_cache_after_n_frames"] = target_cc
+                changed = True
+            if ins.get("batch_size", 1) != 1:
+                ins["batch_size"] = 1
+                changed = True
+            if mode == "oom_retry":
+                if ins.get("dtype") != "float16":
+                    ins["dtype"] = "float16"
+                    changed = True
+                if float(ins.get("scale_factor", 1.0) or 1.0) > 0.5:
+                    ins["scale_factor"] = 0.5
+                    changed = True
+                if ins.get("ensemble"):
+                    ins["ensemble"] = False
+                    changed = True
+    return changed
+
+
 def comfy_upload_file(url, local_path, remote_name=None, timeout=120):
     """Загружает файл в ComfyUI через HTTP POST /upload/image (если --comfy-input не задан)."""
     fname = remote_name or os.path.basename(local_path)
@@ -2195,7 +2318,7 @@ def comfy_submit_and_wait(prompt, comfy_url, timeout=3600, label="comfy",
             return ("%s | batch %d" % (label, batch_num)) if is_batch else label
 
         def _oom_hint(err_text, node_type):
-            if "out of memory" in (err_text or "").lower():
+            if is_cuda_oom_error(err_text):
                 if node_type == "ProPainterOutpaintOffload":
                     return _msg(
                         " | Tip: lower chunk_size (e.g. 12) or flow_scale (e.g. 0.375) in propainter_outpaint_offload_api.json, or use --fit blur",
@@ -2205,6 +2328,21 @@ def comfy_submit_and_wait(prompt, comfy_url, timeout=3600, label="comfy",
                     return _msg(
                         " | Tip: copy propainter_offload_node.py to ComfyUI/custom_nodes/ and restart ComfyUI, or use --fit blur",
                         " | Совет: скопируйте propainter_offload_node.py в ComfyUI/custom_nodes/ и перезапустите ComfyUI, либо выберите --fit blur",
+                    )
+                if node_type == "FILM VFI":
+                    return _msg(
+                        " | Tip: FILM VFI (fp32) exceeds 8 GB VRAM at >=1080p; freeing VRAM / scaling seam bridge or switching to --seam-vfi rife",
+                        " | Совет: FILM VFI (fp32) на >=1080p упирается в 8 ГБ VRAM; сработает очистка VRAM / сжатие зоны стыка или используйте --seam-vfi rife",
+                    )
+                if node_type == "RIFE VFI":
+                    return _msg(
+                        " | Tip: lower RIFE scale_factor (0.5) / dtype=float16 or --rife-chunk",
+                        " | Совет: снизьте scale_factor (0.5) / dtype=float16 в RIFE или уменьшите --rife-chunk",
+                    )
+                if node_type in ("SeedVR2VideoUpscaler", "SeedVR2VideoUpscalerOffload"):
+                    return _msg(
+                        " | Tip: lower batch_size=1 and VAE tile_size=256 in seedvr2_upscale_offload_api.json, or use --upscale cpu_cas",
+                        " | Совет: уменьшите batch_size=1 и tile_size=256 в seedvr2_upscale_offload_api.json, либо выберите --upscale cpu_cas",
                     )
             return ""
 
@@ -2671,10 +2809,17 @@ def print_comfy_status(comfy_url, backend, comfy_input=None):
             )
     except Exception:
         pass
+    vram_tag = ""
+    vram = comfy_get_vram_info(comfy_url, timeout=3.0)
+    if vram:
+        vram_tag = _msg(
+            " | GPU: %s (%.1f/%.1f GiB free)" % (vram["name"], vram["free_gb"], vram["total_gb"]),
+            " | GPU: %s (свободно %.1f/%.1f ГБ)" % (vram["name"], vram["free_gb"], vram["total_gb"]),
+        )
     print(_msg(
-        "ComfyUI: %s | backend: %s%s | %s",
-        "ComfyUI: %s | интерполятор: %s%s | %s",
-    ) % (comfy_url, backend, q_tag, staging))
+        "ComfyUI: %s | backend: %s%s%s | %s",
+        "ComfyUI: %s | интерполятор: %s%s%s | %s",
+    ) % (comfy_url, backend, q_tag, vram_tag, staging))
 
 
 def prompt_comfy_cpu_fallback(args, reason):
@@ -2913,7 +3058,6 @@ def run_seam_interpolation(comfy_url, workflow_path, comfy_input, clip_a, clip_b
 
     with open(workflow_path, encoding="utf-8") as f:
         wf = json.load(f)
-    prompt = copy.deepcopy(wf)
 
     name_a = "seam_%s.mp4" % os.path.splitext(os.path.basename(clip_a))[0]
     name_b = "seam_%s.mp4" % os.path.splitext(os.path.basename(clip_b))[0]
@@ -2929,67 +3073,142 @@ def run_seam_interpolation(comfy_url, workflow_path, comfy_input, clip_a, clip_b
     else:
         shutil.copy2(clip_b, local_b)
 
-    staged_files = []
-    remote_a, path_a = comfy_stage_input(local_a, name_a, comfy_input=comfy_input, comfy_url=comfy_url)
-    if path_a:
-        staged_files.append(path_a)
-    remote_b, path_b = comfy_stage_input(local_b, name_b, comfy_input=comfy_input, comfy_url=comfy_url)
-    if path_b:
-        staged_files.append(path_b)
-
-    # первая нода загрузки - ролик A, вторая - ролик B
-    loaders = [nid for nid, s in prompt.items() if s.get("class_type") == "VHS_LoadVideo"]
-    loaders.sort(key=lambda x: int(x))
-    prompt[loaders[0]]["inputs"]["video"] = remote_a
-    prompt[loaders[1]]["inputs"]["video"] = remote_b
-    # частоту кадров задаём свою: в воркфлоу стоит 30 fps, а ролики уже
-    # приведены к целевой частоте - иначе зона посчиталась бы не с того fps
-    if fps:
-        for nid in loaders:
-            prompt[nid]["inputs"]["force_rate"] = fps
-
-    # длину перехода K берём из узла, который питает TransitionMask ("frames").
-    # В режиме морфа (Z = M-1 вставляемых кадров моста) масок нет, поэтому
-    # этот блок там ничего не меняет.
-    for nid, spec in prompt.items():
-        if spec.get("class_type") == "TransitionMask+":
-            src = spec["inputs"].get("frames")
-            if isinstance(src, list) and len(src) == 2:
-                k_node = prompt.get(str(src[0]))
-                if k_node and k_node.get("class_type", "").startswith("SimpleMathInt"):
-                    k_node["inputs"]["value"] = seam_frames
-
     try:
-        if multiplier:
-            if not set_vfi_multiplier(prompt, multiplier):
-                raise RuntimeError(_msg(
-                    "failed to set VFI multiplier in workflow",
-                    "не удалось задать множитель интерполятора в воркфлоу",
-                ))
+        info_a = ffprobe(local_a)
+        in_w = int(info_a.get("width") or 0)
+        in_h = int(info_a.get("height") or 0)
+    except Exception:
+        in_w, in_h = 0, 0
+    pixels = in_w * in_h
 
-        out_name, out_subfolder, out_type = comfy_submit_and_wait(
-            prompt, comfy_url, timeout=timeout, label="seam",
-        )
-        q = "/view?filename=%s&subfolder=%s&type=%s" % (
-            urllib.parse.quote(out_name), urllib.parse.quote(out_subfolder), urllib.parse.quote(out_type))
-        try:
-            blob = comfy_get_bytes(comfy_url, q)
-        except (urllib.error.URLError, urllib.error.HTTPError, OSError, TimeoutError) as exc:
-            raise ComfyUIError(
-                _msg(
-                    "ComfyUI unreachable while downloading [seam] result %s (%s)" % (out_name, exc),
-                    "ComfyUI недоступен при скачивании результата [seam] %s (%s)" % (out_name, exc),
-                ),
-                reason="server_down",
-                stage="seam",
-                detail=str(exc),
-            ) from exc
-        out = os.path.join(workdir, "seam_%s.mp4" % os.path.splitext(out_name)[0])
-        with open(out, "wb") as f:
-            f.write(blob)
-        if cache_name:
-            _cache_store(cache_dir, cache_name, out)
-        return out
+    has_rife = any(isinstance(sp_, dict) and sp_.get("class_type") == "RIFE VFI" for sp_ in wf.values())
+    has_film = any(isinstance(sp_, dict) and sp_.get("class_type") == "FILM VFI" for sp_ in wf.values())
+
+    # Формируем лесенку попыток для выживания на 8 ГБ GPU:
+    #   1) штатный размер (при >=1.8 MP уже поджимаем clear_cache);
+    #   2) после /free: RIFE -> fp16 + scale_factor=0.5, FILM -> повтор после очистки VRAM;
+    #   3) если всё ещё OOM и сторона >1280 (напр. 1080x1920) -> 720x1280 + возврат к исходному размеру;
+    #   4) если и это OOM и сторона >960 -> 540x960 + возврат к исходному размеру.
+    attempts = [{"mode": "tight" if pixels >= 1800000 else "normal", "max_side": None, "free_first": False}]
+    attempts.append({"mode": "oom_retry", "max_side": None, "free_first": True})
+    if max(in_w, in_h) > 1280 and (has_film or has_rife):
+        attempts.append({"mode": "oom_retry", "max_side": 1280, "free_first": True})
+    if max(in_w, in_h) > 960 and (has_film or has_rife):
+        attempts.append({"mode": "oom_retry", "max_side": 960, "free_first": True})
+
+    staged_files = []
+    try:
+        last_oom_exc = None
+        for att_idx, att in enumerate(attempts):
+            if att["free_first"]:
+                comfy_free_memory(comfy_url)
+            cur_a, cur_b = local_a, local_b
+            cur_name_a, cur_name_b = name_a, name_b
+            scaled_back_to = None
+            if att["max_side"] and in_w > 0 and in_h > 0:
+                sw, sh = _scale_dims_to_max_side(in_w, in_h, att["max_side"])
+                if (sw, sh) != (in_w, in_h):
+                    scaled_a = os.path.join(workdir, "stage_low%d_%s" % (att["max_side"], name_a))
+                    scaled_b = os.path.join(workdir, "stage_low%d_%s" % (att["max_side"], name_b))
+                    for src_in, dst_out in ((local_a, scaled_a), (local_b, scaled_b)):
+                        run([
+                            "ffmpeg", "-y", "-v", "error", "-i", src_in,
+                            "-vf", "scale=%d:%d:flags=lanczos" % (sw, sh),
+                            "-map", "0:v:0", "-map", "0:a?",
+                            "-c:v", "libx264", "-crf", "14", "-preset", "veryfast", "-pix_fmt", "yuv420p",
+                            "-c:a", "copy", dst_out,
+                        ])
+                    cur_a, cur_b = scaled_a, scaled_b
+                    cur_name_a = "low%d_%s" % (att["max_side"], name_a)
+                    cur_name_b = "low%d_%s" % (att["max_side"], name_b)
+                    scaled_back_to = (in_w, in_h)
+                    print(_msg(
+                        "  seam VRAM recovery: retrying at %dx%d (will restore %dx%d)..." % (sw, sh, in_w, in_h),
+                        "  восстановление при нехватке VRAM: повторяю стык в %dx%d (с возвратом к %dx%d)..." % (sw, sh, in_w, in_h),
+                    ), flush=True)
+
+            remote_a, path_a = comfy_stage_input(cur_a, cur_name_a, comfy_input=comfy_input, comfy_url=comfy_url)
+            if path_a and path_a not in staged_files:
+                staged_files.append(path_a)
+            remote_b, path_b = comfy_stage_input(cur_b, cur_name_b, comfy_input=comfy_input, comfy_url=comfy_url)
+            if path_b and path_b not in staged_files:
+                staged_files.append(path_b)
+
+            prompt = copy.deepcopy(wf)
+            loaders = [nid for nid, s in prompt.items() if s.get("class_type") == "VHS_LoadVideo"]
+            loaders.sort(key=lambda x: int(x))
+            prompt[loaders[0]]["inputs"]["video"] = remote_a
+            prompt[loaders[1]]["inputs"]["video"] = remote_b
+            if fps:
+                for nid in loaders:
+                    prompt[nid]["inputs"]["force_rate"] = fps
+
+            for nid, spec in prompt.items():
+                if spec.get("class_type") == "TransitionMask+":
+                    src_ref = spec["inputs"].get("frames")
+                    if isinstance(src_ref, list) and len(src_ref) == 2:
+                        k_node = prompt.get(str(src_ref[0]))
+                        if k_node and k_node.get("class_type", "").startswith("SimpleMathInt"):
+                            k_node["inputs"]["value"] = seam_frames
+
+            if multiplier:
+                if not set_vfi_multiplier(prompt, multiplier):
+                    raise RuntimeError(_msg(
+                        "failed to set VFI multiplier in workflow",
+                        "не удалось задать множитель интерполятора в воркфлоу",
+                    ))
+            if att["mode"] in ("tight", "oom_retry"):
+                _patch_vfi_low_vram(prompt, mode=att["mode"])
+
+            try:
+                out_name, out_subfolder, out_type = comfy_submit_and_wait(
+                    prompt, comfy_url, timeout=timeout, label="seam",
+                )
+            except Exception as exc:
+                if is_cuda_oom_error(exc) and att_idx + 1 < len(attempts):
+                    last_oom_exc = exc
+                    print(_msg(
+                        "  seam VRAM OOM on attempt %d -> freeing ComfyUI VRAM and retrying with lighter profile..." % (att_idx + 1),
+                        "  нехватка VRAM на стыке (попытка %d) -> очищаю VRAM ComfyUI и повторяю в облегчённом режиме..." % (att_idx + 1),
+                    ), flush=True)
+                    continue
+                raise
+
+            q = "/view?filename=%s&subfolder=%s&type=%s" % (
+                urllib.parse.quote(out_name), urllib.parse.quote(out_subfolder), urllib.parse.quote(out_type))
+            try:
+                blob = comfy_get_bytes(comfy_url, q)
+            except (urllib.error.URLError, urllib.error.HTTPError, OSError, TimeoutError) as exc:
+                raise ComfyUIError(
+                    _msg(
+                        "ComfyUI unreachable while downloading [seam] result %s (%s)" % (out_name, exc),
+                        "ComfyUI недоступен при скачивании результата [seam] %s (%s)" % (out_name, exc),
+                    ),
+                    reason="server_down",
+                    stage="seam",
+                    detail=str(exc),
+                ) from exc
+            out = os.path.join(workdir, "seam_%s.mp4" % os.path.splitext(out_name)[0])
+            if scaled_back_to:
+                raw_low = os.path.join(workdir, "seam_raw_low%d_%s.mp4" % (att["max_side"], os.path.splitext(out_name)[0]))
+                with open(raw_low, "wb") as f:
+                    f.write(blob)
+                rw, rh = scaled_back_to
+                run([
+                    "ffmpeg", "-y", "-v", "error", "-i", raw_low,
+                    "-vf", "scale=%d:%d:flags=lanczos,unsharp=3:3:0.35" % (rw, rh),
+                    "-map", "0:v:0", "-map", "0:a?",
+                    "-c:v", "libx264", "-crf", "15", "-preset", "veryfast", "-pix_fmt", "yuv420p",
+                    "-c:a", "copy", out,
+                ])
+            else:
+                with open(out, "wb") as f:
+                    f.write(blob)
+            if cache_name:
+                _cache_store(cache_dir, cache_name, out)
+            return out
+        if last_oom_exc is not None:
+            raise last_oom_exc
     finally:
         if not keep_temp:
             for sp in staged_files:
@@ -3088,6 +3307,17 @@ def run_rife_interpolation(comfy_url, workflow_path, comfy_input, src, src_fps, 
     with open(workflow_path, encoding="utf-8") as f:
         base_wf = json.load(f)
     out_fps = multiplier * src_fps
+    try:
+        src_info = ffprobe(src)
+        in_w = int(src_info.get("width") or 0)
+        in_h = int(src_info.get("height") or 0)
+    except Exception:
+        in_w, in_h = 0, 0
+    low_vram_rife = False
+    film_max_side = None
+    if in_w * in_h >= 1800000:
+        _patch_vfi_low_vram(base_wf, mode="tight")
+
     parts = []
     s = 0
     staged_chunks = []
@@ -3097,16 +3327,76 @@ def run_rife_interpolation(comfy_url, workflow_path, comfy_input, src, src_fps, 
         length = e - s + 1
         chunk_file = os.path.join(workdir, "chunk_%05d.mp4" % s)
         trim_video(src, chunk_file, s, length, src_fps)
-        name = "%s_chunk_%05d_%05d.mp4" % (backend, s, e)
-        remote_name, staged_p = comfy_stage_input(chunk_file, name, comfy_input=comfy_input, comfy_url=comfy_url)
+        cur_chunk = chunk_file
+        cur_name = "%s_chunk_%05d_%05d.mp4" % (backend, s, e)
+        scaled_restore = None
+        if film_max_side and in_w > 0 and in_h > 0:
+            sw, sh = _scale_dims_to_max_side(in_w, in_h, film_max_side)
+            if (sw, sh) != (in_w, in_h):
+                low_chunk = os.path.join(workdir, "chunk_low%d_%05d.mp4" % (film_max_side, s))
+                run([
+                    "ffmpeg", "-y", "-v", "error", "-i", chunk_file,
+                    "-vf", "scale=%d:%d:flags=lanczos" % (sw, sh),
+                    "-c:v", "libx264", "-crf", "14", "-preset", "veryfast", "-pix_fmt", "yuv420p",
+                    low_chunk,
+                ])
+                cur_chunk = low_chunk
+                cur_name = "%s_chunk_low%d_%05d_%05d.mp4" % (backend, film_max_side, s, e)
+                scaled_restore = (in_w, in_h)
+
+        remote_name, staged_p = comfy_stage_input(cur_chunk, cur_name, comfy_input=comfy_input, comfy_url=comfy_url)
         if staged_p:
             staged_chunks.append(staged_p)
-        res = comfy_run_workflow(base_wf, comfy_url, workdir,
-                                 {"video": remote_name, "force_rate": src_fps,
-                                  "multiplier": multiplier, "frame_rate": out_fps,
-                                  "filename_prefix": "%s_fps" % backend},
-                                 timeout=timeout, tag="%s_chunk" % backend,
-                                 label="%s fps %d..%d/%d" % (backend, s, e, n - 1))
+        try:
+            res = comfy_run_workflow(base_wf, comfy_url, workdir,
+                                     {"video": remote_name, "force_rate": src_fps,
+                                      "multiplier": multiplier, "frame_rate": out_fps,
+                                      "filename_prefix": "%s_fps" % backend},
+                                     timeout=timeout, tag="%s_chunk" % backend,
+                                     label="%s fps %d..%d/%d" % (backend, s, e, n - 1))
+        except Exception as exc:
+            if is_cuda_oom_error(exc):
+                comfy_free_memory(comfy_url)
+                if chunk_frames > 4:
+                    chunk_frames = max(4, chunk_frames // 2)
+                    print(_msg(
+                        "  %s VRAM OOM -> freeing VRAM and shrinking chunk_frames=%d, retrying..." % (backend, chunk_frames),
+                        "  нехватка VRAM в %s -> очищаю VRAM, уменьшаю чанк до %d кадров и повторяю..." % (backend, chunk_frames),
+                    ), flush=True)
+                    continue
+                if backend == "rife" and not low_vram_rife:
+                    low_vram_rife = True
+                    _patch_vfi_low_vram(base_wf, mode="oom_retry")
+                    print(_msg(
+                        "  RIFE VRAM OOM -> switching to float16 + scale_factor=0.5, retrying...",
+                        "  нехватка VRAM в RIFE -> включаю float16 + scale_factor=0.5 и повторяю...",
+                    ), flush=True)
+                    continue
+                if backend == "film" and max(in_w, in_h) > 1280 and film_max_side is None:
+                    film_max_side = 1280
+                    print(_msg(
+                        "  FILM VRAM OOM -> retrying FPS chunk at max side 1280 and restoring %dx%d..." % (in_w, in_h),
+                        "  нехватка VRAM в FILM -> повторяю чанк FPS при макс. стороне 1280 с возвратом к %dx%d..." % (in_w, in_h),
+                    ), flush=True)
+                    continue
+                if backend == "film" and max(in_w, in_h) > 960 and film_max_side != 960:
+                    film_max_side = 960
+                    print(_msg(
+                        "  FILM VRAM OOM -> retrying FPS chunk at max side 960 and restoring %dx%d..." % (in_w, in_h),
+                        "  нехватка VRAM в FILM -> повторяю чанк FPS при макс. стороне 960 с возвратом к %dx%d..." % (in_w, in_h),
+                    ), flush=True)
+                    continue
+            raise
+        if scaled_restore:
+            rw, rh = scaled_restore
+            res_hi = os.path.join(workdir, "chunk_hi_%05d.mp4" % s)
+            run([
+                "ffmpeg", "-y", "-v", "error", "-i", res,
+                "-vf", "scale=%d:%d:flags=lanczos,unsharp=3:3:0.35" % (rw, rh),
+                "-c:v", "libx264", "-crf", "15", "-preset", "veryfast", "-pix_fmt", "yuv420p",
+                res_hi,
+            ])
+            res = res_hi
         got = count_frames(res)
         want = (length - 1) * multiplier + 1
         if got != want:
@@ -6570,6 +6860,129 @@ def print_plan(seams):
             print("      %s" % s["reason"])
 
 
+def _estimate_vfi_vram_gb(backend, width, height):
+    """Грубая оценка пиковой VRAM (GiB) для ComfyUI VFI-ноды при заданном разрешении."""
+    pixels = max(1, int(width or 0) * int(height or 0))
+    mp = pixels / 1000000.0
+    if backend == "film":
+        if mp >= 1.8:
+            return 5.0
+        if mp >= 0.9:
+            return 2.6
+        return 1.4
+    if backend == "rife":
+        if mp >= 1.8:
+            return 3.0
+        if mp >= 0.9:
+            return 1.6
+        return 0.9
+    return 0.0
+
+
+def analyze_seam_and_vram_risks(seams, frames, width, height, args, comfy_url=None):
+    """Анализирует потенциально опасные участки склейки (визуальные артефакты и риск OOM VRAM)."""
+    comfy_seams = [s for s in seams if s.get("action") in ("morph", "vfi_morph") and s.get("zone", 0) > 0]
+    backend = getattr(args, "seam_vfi", "none")
+    need_vram_check = bool(comfy_seams and backend in ("film", "rife"))
+    vram_info = comfy_get_vram_info(comfy_url or getattr(args, "comfy_url", None)) if need_vram_check else None
+
+    vram_alerts = []
+    if need_vram_check:
+        est_gb = _estimate_vfi_vram_gb(backend, width, height)
+        if vram_info:
+            free_gb = vram_info["free_gb"]
+            total_gb = vram_info["total_gb"]
+            if free_gb < est_gb * 1.05 or (backend == "film" and (width * height) >= 1800000 and total_gb <= 8.5):
+                vram_alerts.append(_msg(
+                    "VRAM risk (%s at %dx%d): ~%.1f GiB needed, GPU free %.1f/%.1f GiB (%s) — auto-recovery (/free + scaled bridge) enabled"
+                    % (backend.upper(), width, height, est_gb, free_gb, total_gb, vram_info["name"]),
+                    "Риск нехватки VRAM (%s на %dx%d): нужно ~%.1f ГБ, свободно %.1f/%.1f ГБ (%s) — включена авто-защита (/free + сжатие зоны при OOM)"
+                    % (backend.upper(), width, height, est_gb, free_gb, total_gb, vram_info["name"]),
+                ))
+        elif backend == "film" and (width * height) >= 1800000:
+            vram_alerts.append(_msg(
+                "VRAM risk (FILM fp32 at %dx%d): requires ~%.1f GiB free VRAM (auto-recovery on OOM enabled)"
+                % (width, height, est_gb),
+                "Риск нехватки VRAM (FILM fp32 на %dx%d): требуется ~%.1f ГБ свободной VRAM (включена авто-защита при OOM)"
+                % (width, height, est_gb),
+            ))
+
+    seam_alerts = []
+    for i, s in enumerate(seams):
+        risks = []
+        act = s.get("action")
+        zone = int(s.get("zone") or 0)
+        jr = s.get("jump_ratio")
+        sd = s.get("ssim_drop")
+        ssim = s.get("ssim")
+        cls = s.get("class")
+
+        if act in ("morph", "vfi_morph") and zone > 0:
+            if (jr is not None and jr >= 20.0) or (sd is not None and sd >= 0.40):
+                risks.append(_msg(
+                    "strong jump (x%.1f, dSSIM %.2f) — possible morph warping" % (jr or 0.0, sd or 0.0),
+                    "резкий скачок (x%.1f, dSSIM %.2f) — возможны искажения морфа" % (jr or 0.0, sd or 0.0),
+                ))
+            elif cls == "same_plan" and ssim is not None and ssim < 0.55:
+                risks.append(_msg(
+                    "low boundary similarity (SSIM* %.3f) — morph may smear" % ssim,
+                    "низкое сходство краёв (SSIM* %.3f) — морф может размыть детали" % ssim,
+                ))
+            elif cls == "different" and act == "morph":
+                risks.append(_msg(
+                    "different scenes — synthetic morph bridge",
+                    "разные планы — синтетический морф-мост",
+                ))
+            if vram_alerts and backend == "film" and (width * height) >= 1800000:
+                risks.append(_msg(
+                    "high VRAM (FILM fp32 %dx%d)" % (width, height),
+                    "высокая нагрузка VRAM (FILM fp32 %dx%d)" % (width, height),
+                ))
+
+        if frames and i + 1 < len(frames) and zone > 0 and act != "morph":
+            min_clip = min(int(frames[i] or 0), int(frames[i + 1] or 0))
+            if min_clip > 0 and zone * 2 > min_clip:
+                risks.append(_msg(
+                    "short clip (%d frames) vs zone (%d frames)" % (min_clip, zone),
+                    "короткий ролик (%d кадр.) относительно зоны (%d кадр.)" % (min_clip, zone),
+                ))
+
+        if risks:
+            s["risks"] = risks
+            seam_alerts.append({
+                "seam": i + 1,
+                "from": s.get("from"),
+                "to": s.get("to"),
+                "reasons": list(risks),
+            })
+        else:
+            s.pop("risks", None)
+
+    return {
+        "has_risks": bool(vram_alerts or seam_alerts),
+        "vram": vram_info,
+        "vram_risks": vram_alerts,
+        "seam_risks": seam_alerts,
+    }
+
+
+def print_seam_risks(risk_report):
+    """Печатает предупреждения по потенциально опасным стыкам и нехватке VRAM."""
+    if not risk_report or not risk_report.get("has_risks"):
+        return
+    print(_msg(
+        "risk analysis (potentially tricky seams / VRAM):",
+        "анализ рисков (потенциально опасные стыки и VRAM):",
+    ))
+    for msg in risk_report.get("vram_risks") or []:
+        print("  ! %s" % msg)
+    for item in risk_report.get("seam_risks") or []:
+        print(_msg(
+            "  ! seam %d (%s -> %s): %s" % (item["seam"], item["from"], item["to"], "; ".join(item["reasons"])),
+            "  ! стык %d (%s -> %s): %s" % (item["seam"], item["from"], item["to"], "; ".join(item["reasons"])),
+        ))
+
+
 def seam_inputs(norm, auds, frames, keep, i, fps, tmp, tail_a=None, head_b=None):
     """Ролики и звук для зоны стыка, подрезанные по кадрам, оставшимся в финале.
 
@@ -7051,11 +7464,69 @@ def _assemble_segments_and_audio(norm, auds, frames, seams, args, fps, width, he
 
     keep = keep_ranges(seams, frames)
     enforce_zone_budget(seams, keep)
+    risk_report = analyze_seam_and_vram_risks(
+        seams, frames, width, height, args, comfy_url=getattr(args, "comfy_url", None),
+    )
+    if risk_report.get("has_risks"):
+        report["risks"] = risk_report
+        print_seam_risks(risk_report)
+
+    has_comfy_seams = any(
+        s.get("zone") and s.get("action") in ("morph", "vfi_morph") for s in seams
+    )
+    if has_comfy_seams and getattr(args, "comfy_url", None):
+        comfy_free_memory(args.comfy_url)
+
     zones = {}
     seam_full = {}
     zone_off = {}
     keep_comfy = bool(getattr(args, "keep_temp", False))
     cache_dir = resolve_cache_dir(args)
+
+    def _fallback_seam_to_cpu_oom(seam_idx, seam_obj, want_z, exc_obj):
+        avail_a = max(
+            (keep[seam_idx][1] - keep[seam_idx][0])
+            - (seams[seam_idx - 1]["zone"] if (seam_idx > 0 and seams[seam_idx - 1].get("action") != "morph") else 0)
+            - 1,
+            0,
+        )
+        avail_b = max(
+            (keep[seam_idx + 1][1] - keep[seam_idx + 1][0])
+            - (seams[seam_idx + 1]["zone"] if (seam_idx + 1 < len(seams) and seams[seam_idx + 1].get("action") != "morph") else 0)
+            - 1,
+            0,
+        )
+        eff_z = min(int(want_z), avail_a, avail_b)
+        seam_obj["fallback"] = "cpu_oom"
+        if eff_z >= 1:
+            seam_obj["action"] = "soft_fade"
+            seam_obj["zone"] = eff_z
+            seam_obj["reason"] = ((seam_obj.get("reason") or "") + _msg(
+                "; ComfyUI VRAM OOM - fallback to CPU dissolve",
+                "; нехватка VRAM в ComfyUI - заменено CPU-растворением",
+            ))
+            print(_msg(
+                "  seam %d: ComfyUI VRAM exhausted (%s) -> CPU dissolve (%d frames)"
+                % (seam_idx + 1, str(exc_obj).splitlines()[0], eff_z),
+                "  стык %d: нехватка VRAM в ComfyUI (%s) -> CPU-растворение (%d кадр.)"
+                % (seam_idx + 1, str(exc_obj).splitlines()[0], eff_z),
+            ))
+            zones[seam_idx] = build_blend_zone(
+                norm[seam_idx], norm[seam_idx + 1], keep, seam_idx, eff_z, fps,
+                os.path.join(tmp, "zone_%02d.mp4" % seam_idx),
+            )
+        else:
+            seam_obj["action"] = "hard_cut"
+            seam_obj["zone"] = 0
+            seam_obj["reason"] = ((seam_obj.get("reason") or "") + _msg(
+                "; ComfyUI VRAM OOM - fallback to cut",
+                "; нехватка VRAM в ComfyUI - заменено прямым стыком",
+            ))
+            print(_msg(
+                "  seam %d: ComfyUI VRAM exhausted -> hard cut" % (seam_idx + 1),
+                "  стык %d: нехватка VRAM в ComfyUI -> прямой стык" % (seam_idx + 1),
+            ))
+
     for i in range(len(norm) - 1):
         z = seams[i]["zone"]
         if not z:
@@ -7072,34 +7543,51 @@ def _assemble_segments_and_audio(norm, auds, frames, seams, args, fps, width, he
             )
             wf = s.get("workflow") or args.workflow
             mult = s.get("multiplier") or seam_multiplier
-            res = run_seam_interpolation(args.comfy_url, wf, args.comfy_input,
-                                         a_clip, b_clip, z, tmp,
-                                         aud_a=a_aud, aud_b=b_aud, fps=fps,
-                                         multiplier=mult, keep_temp=keep_comfy,
-                                         cache_dir=cache_dir)
-            seam_full[i] = res
-            zone_off[i] = edge_a
-            zv = os.path.join(tmp, "zone_%02d.mp4" % i)
-            trim_video(res, zv, edge_a, z, fps, width=width, height=height)
-            zones[i] = zv
-            continue
-        if s["action"] == "vfi_morph":
-            a_clip, a_aud, b_clip, b_aud = seam_inputs(norm, auds, frames, keep, i, fps, tmp)
-            na = keep[i][1] - keep[i][0]
-            nb = keep[i + 1][1] - keep[i + 1][0]
-            if na >= z + 1 and nb >= z + 1:
-                wf = s.get("workflow") or args.workflow
-                mult = s.get("multiplier") or seam_multiplier
+            try:
                 res = run_seam_interpolation(args.comfy_url, wf, args.comfy_input,
                                              a_clip, b_clip, z, tmp,
                                              aud_a=a_aud, aud_b=b_aud, fps=fps,
                                              multiplier=mult, keep_temp=keep_comfy,
                                              cache_dir=cache_dir)
                 seam_full[i] = res
-                zone_off[i] = na - z
+                zone_off[i] = edge_a
                 zv = os.path.join(tmp, "zone_%02d.mp4" % i)
-                trim_video(res, zv, max(na - z, 0), z, fps, width=width, height=height)
+                trim_video(res, zv, edge_a, z, fps, width=width, height=height)
                 zones[i] = zv
+            except Exception as exc:
+                if is_cuda_oom_error(exc):
+                    _fallback_seam_to_cpu_oom(i, s, z, exc)
+                else:
+                    raise
+            continue
+        if s["action"] == "vfi_morph":
+            na = keep[i][1] - keep[i][0]
+            nb = keep[i + 1][1] - keep[i + 1][0]
+            if na >= z + 1 and nb >= z + 1:
+                na_seam = min(na, z + 2)
+                nb_seam = min(nb, z + 2)
+                a_clip, a_aud, b_clip, b_aud = seam_inputs(
+                    norm, auds, frames, keep, i, fps, tmp,
+                    tail_a=na_seam, head_b=nb_seam,
+                )
+                wf = s.get("workflow") or args.workflow
+                mult = s.get("multiplier") or seam_multiplier
+                try:
+                    res = run_seam_interpolation(args.comfy_url, wf, args.comfy_input,
+                                                 a_clip, b_clip, z, tmp,
+                                                 aud_a=a_aud, aud_b=b_aud, fps=fps,
+                                                 multiplier=mult, keep_temp=keep_comfy,
+                                                 cache_dir=cache_dir)
+                    seam_full[i] = res
+                    zone_off[i] = max(na_seam - z, 0)
+                    zv = os.path.join(tmp, "zone_%02d.mp4" % i)
+                    trim_video(res, zv, max(na_seam - z, 0), z, fps, width=width, height=height)
+                    zones[i] = zv
+                except Exception as exc:
+                    if is_cuda_oom_error(exc):
+                        _fallback_seam_to_cpu_oom(i, s, z, exc)
+                    else:
+                        raise
                 continue
             s["action"] = "soft_fade"
             s["zone"] = max(1, min(z - 1, na, nb))
@@ -7538,6 +8026,14 @@ def analyze(args):
         print(_msg("auto plan: %s" % plan_err, "план режима auto: %s" % plan_err))
     elif seams:
         print_plan(seams)
+        analyze_frames = [i.get("frames") or 0 for i in infos] if len(infos) > 1 else None
+        risk_rep = analyze_seam_and_vram_risks(
+            seams, analyze_frames, target_w or 0, target_h or 0, args,
+            comfy_url=getattr(args, "comfy_url", None),
+        )
+        if risk_rep.get("has_risks"):
+            report["risks"] = risk_rep
+            print_seam_risks(risk_rep)
     elif len(infos) == 1:
         print(_msg("  no sharp internal jumps detected (clip looks smooth).",
                    "  резких внутренних скачков не найдено (ролик уже плавный)."))
@@ -7857,6 +8353,8 @@ def join(args):
                 method = "drop" if (src_fps > fps + 0.01 or fps_dropped_pre) else "keep"
             elif work_fps < fps - 0.01:
                 if args.interp in ("rife", "film"):
+                    if (needs_clip_upscale and upscale_mode == "seedvr2") or needs_outpaint:
+                        comfy_free_memory(args.comfy_url)
                     mult = max(2, int(math.ceil(fps / work_fps - 1e-6)))
                     wf_fps = args.fps_workflow or os.path.join(
                         here, "film_fps_api.json" if args.interp == "film" else "rife_fps_api.json"

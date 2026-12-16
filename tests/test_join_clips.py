@@ -3705,3 +3705,138 @@ def test_default_dialogs_without_auto_downscale_fit_and_unified_manual(tmp_path)
     assert r_man_u.returncode == 0, r_man_u.stderr + r_man_u.stdout
     rep_mu = json.load(open(str(tmp_path / "join_manual_unified.report.json"), encoding="utf-8"))
     assert rep_mu["target"]["mode"] == "manual"
+
+
+def test_vram_oom_recovery_scaled_seam_and_risk_analysis(tmp_path):
+    """1080x1920 FILM OOM recovers via /free + downscaled bridge (and CPU seam fallback if all tiers OOM) + risk analysis."""
+    import socket, time, urllib.request
+    from unittest import mock
+
+    c1 = str(tmp_path / "c1.mp4")
+    c2 = str(tmp_path / "c2.mp4")
+    seam_vid = str(tmp_path / "seam_ok.mp4")
+    _make_clip(c1, "red", frames=15, w=1080, h=1920, fps=24)
+    _make_clip(c2, "blue", frames=15, w=1080, h=1920, fps=24)
+    _make_clip(seam_vid, "yellow", frames=30, w=720, h=1280, fps=24)
+
+    comfy_in = tmp_path / "comfy_in"
+    comfy_in.mkdir()
+    mock_work = tmp_path / "mock_work"
+    mock_work.mkdir()
+
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+
+    srv = subprocess.Popen(
+        [
+            sys.executable, os.path.join(REPO, "mock_comfy.py"), str(port),
+            "--input-dir", str(comfy_in),
+            "--seam-video", seam_vid,
+            "--work-dir", str(mock_work),
+            "--oom-max-width", "800",
+            "--oom-node", "FILM VFI",
+            "--vram-total-gb", "8.0",
+            "--vram-free-gb", "4.1",
+        ],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    )
+    try:
+        url = f"http://127.0.0.1:{port}"
+        for _ in range(40):
+            try:
+                urllib.request.urlopen(url + "/queue", timeout=0.5).read()
+                break
+            except Exception:
+                time.sleep(0.1)
+
+        # 1. Pre-flight analyze reports VRAM risk & strong jump risk at 1080x1920 FILM on 8GB GPU
+        ra = _run_cli([
+            "analyze", "--input", c1, c2, "--seam-vfi", "film",
+            "--comfy-url", url, "--log", "--lang", "en",
+        ])
+        assert ra.returncode == 0, ra.stderr + ra.stdout
+        assert "risk analysis" in ra.stdout
+        assert "VRAM risk (FILM at 1080x1920)" in ra.stdout
+
+        # 2. End-to-end join at 1080x1920: FILM OOM triggers /free + downscale to 720x1280 + restore 1080x1920
+        out_ok = str(tmp_path / "joined_1080.mp4")
+        rj = _run_cli([
+            "join", "--input", c1, c2, "--out", out_ok,
+            "--mode", "auto", "--seam-vfi", "film", "--seam-mode", "morph",
+            "--comfy-url", url, "--comfy-input", str(comfy_in),
+            "--auto", "--log", "--lang", "en",
+        ])
+        assert rj.returncode == 0, rj.stderr + rj.stdout
+        assert "seam VRAM recovery: retrying at 720x1280 (will restore 1080x1920)" in rj.stdout
+        assert os.path.exists(out_ok)
+        out_info = jc.ffprobe(out_ok)
+        assert (out_info["width"], out_info["height"]) == (1080, 1920)
+        mstats = json.loads(urllib.request.urlopen(url + "/mock_stats", timeout=2).read().decode())
+        assert mstats["frees"] >= 2
+    finally:
+        srv.terminate()
+        srv.wait(timeout=5)
+
+    # 3. If ALL GPU OOM recovery tiers fail on a seam, _assemble_segments_and_audio degrades ONLY that seam to CPU soft_fade
+    with mock.patch.object(jc, "run_seam_interpolation", side_effect=RuntimeError("CUDA out of memory: 0 bytes free")):
+        out_fb = str(tmp_path / "joined_fb.mp4")
+        rep = {"seams": [], "target": {"width": 1080, "height": 1920, "fps": 24}}
+        norm_a = str(tmp_path / "na.mp4")
+        norm_b = str(tmp_path / "nb.mp4")
+        aud_a = str(tmp_path / "na.wav")
+        aud_b = str(tmp_path / "nb.wav")
+        _make_clip(norm_a, "red", frames=15, w=320, h=180, fps=24)
+        _make_clip(norm_b, "blue", frames=15, w=320, h=180, fps=24)
+        jc.extract_audio(norm_a, aud_a)
+        jc.extract_audio(norm_b, aud_b)
+        seams = [{
+            "index": 0, "from": "a.mp4", "to": "b.mp4", "class": "same_plan",
+            "matched": False, "ssim": 0.62, "zncc": 0.90, "jump_ratio": 25.0, "ssim_drop": 0.42,
+        }]
+        ns = jc.argparse.Namespace(
+            out=out_fb, mode="auto", seam_mode="morph", seam_vfi="film",
+            comfy_url="http://127.0.0.1:9", comfy_input=None,
+            fade_ms=200, min_morph_frames=4, max_morph_frames=12,
+            no_audio_crossfade=False, no_auto_morph=False,
+            audio_mode="auto", audio_fade_ms=None, audio_curve=None, audio_override=None,
+            dip_ms=60, _dip_ms_explicit=False, morph_audio="auto",
+            auto_cut="auto", seam_override=None, user_workflow=None,
+            workflow=os.path.join(REPO, "video_join_v4_api.json"),
+            keep_temp=False, no_cache=True, interactive=False, lang_resolved="en",
+        )
+        res_fb = jc._assemble_segments_and_audio(
+            [norm_a, norm_b], [aud_a, aud_b], [15, 15], seams, ns, 24.0, 320, 180,
+            str((tmp_path / "tmp_fb").mkdir(exist_ok=True) or (tmp_path / "tmp_fb")), REPO, rep,
+        )
+        assert os.path.exists(res_fb)
+        assert seams[0]["fallback"] == "cpu_oom"
+        assert seams[0]["action"] == "soft_fade"
+        assert rep["risks"]["has_risks"] is True
+
+    # 4. run_rife_interpolation shrinks chunk_frames on CUDA OOM and recovers
+    src_fps = str(tmp_path / "fps_src.mp4")
+    _make_clip(src_fps, "green", frames=12, w=320, h=180, fps=24)
+    seen_chunks = []
+    def fake_run_wf(base_wf, comfy_url, workdir, patch, timeout=3600, tag="rife", label=None):
+        seen_chunks.append(patch["video"])
+        if len(seen_chunks) == 1:
+            raise RuntimeError("Allocation on device 0 would exceed allowed memory (out of memory)")
+        out_m = str(tmp_path / f"m_{len(seen_chunks)}.mp4")
+        ch_path = os.path.join(workdir, "chunk_%05d.mp4" % int(patch["video"].split("_")[2]))
+        nf = jc.count_frames(ch_path)
+        want_n = (nf - 1) * 2 + 1
+        jc.run([
+            "ffmpeg", "-y", "-v", "error", "-f", "lavfi",
+            "-i", "color=c=green:s=320x180:r=48", "-vframes", str(want_n),
+            "-c:v", "libx264", "-crf", "18", "-pix_fmt", "yuv420p", out_m,
+        ])
+        return out_m
+    with mock.patch.object(jc, "comfy_run_workflow", side_effect=fake_run_wf),          mock.patch.object(jc, "comfy_stage_input", side_effect=lambda p, n, **kw: (n, None)),          mock.patch.object(jc, "comfy_free_memory") as m_free:
+        out_r = jc.run_rife_interpolation(
+            "http://127.0.0.1:9", os.path.join(REPO, "rife_fps_api.json"),
+            None, src_fps, 24.0, 2, 12, str((tmp_path / "tmp_r").mkdir(exist_ok=True) or (tmp_path / "tmp_r")), backend="rife",
+        )
+    assert os.path.exists(out_r)
+    assert m_free.call_count >= 1
+    assert len(seen_chunks) >= 3  # 1st failed (12 frames -> chunk halved to 6), then 2 chunks succeeded

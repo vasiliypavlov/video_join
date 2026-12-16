@@ -28,7 +28,7 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs, unquote
 
-STATE = {"prompts": [], "results": {}, "batch_pending": set(), "history_prompts": {}, "errors": {}, "running": [], "interrupts": 0, "queue_deletes": [], "interrupted_pids": set(), "lock": threading.Lock()}
+STATE = {"prompts": [], "results": {}, "batch_pending": set(), "history_prompts": {}, "errors": {}, "running": [], "interrupts": 0, "frees": 0, "queue_deletes": [], "interrupted_pids": set(), "lock": threading.Lock()}
 ARGS = None
 
 
@@ -185,6 +185,11 @@ class H(BaseHTTPRequestHandler):
             self.send_header("Content-Length", "0")
             self.end_headers()
             return
+        if u.path.startswith("/free"):
+            with STATE["lock"]:
+                STATE["frees"] += 1
+            self._json({"ok": True})
+            return
         if u.path.startswith("/queue"):
             try:
                 info = json.loads(raw or b"{}")
@@ -289,17 +294,58 @@ class H(BaseHTTPRequestHandler):
                             if cur_pid in STATE["interrupted_pids"]:
                                 return
                         time.sleep(min(0.05, max(0.0, end_t - time.time())))
+                oom_triggered = False
+                if getattr(ARGS, "oom_max_width", None) and loaders:
+                    for lname in loaders:
+                        lpath = os.path.join(ARGS.input_dir, str(lname))
+                        if os.path.isfile(lpath):
+                            try:
+                                pr = json.loads(subprocess.check_output([
+                                    "ffprobe", "-v", "error", "-select_streams", "v:0",
+                                    "-show_entries", "stream=width", "-of", "json", lpath,
+                                ], text=True))
+                                w0 = int((pr.get("streams") or [{}])[0].get("width", 0) or 0)
+                                if w0 > int(ARGS.oom_max_width):
+                                    oom_triggered = True
+                                    break
+                            except Exception:
+                                pass
+                if not oom_triggered and getattr(ARGS, "oom_max_width", None) and video:
+                    vpath = os.path.join(ARGS.input_dir, str(video))
+                    if os.path.isfile(vpath):
+                        try:
+                            pr = json.loads(subprocess.check_output([
+                                "ffprobe", "-v", "error", "-select_streams", "v:0",
+                                "-show_entries", "stream=width", "-of", "json", vpath,
+                            ], text=True))
+                            w0 = int((pr.get("streams") or [{}])[0].get("width", 0) or 0)
+                            if w0 > int(ARGS.oom_max_width):
+                                oom_triggered = True
+                        except Exception:
+                            pass
+                fail_node_eff = (
+                    (getattr(ARGS, "oom_node", None) or "FILM VFI")
+                    if oom_triggered
+                    else ARGS.fail_node
+                )
                 fail_this = bool(
-                    ARGS.fail_node
-                    and (ARGS.fail_batch is None or ARGS.fail_batch == b_idx)
+                    fail_node_eff
+                    and (oom_triggered or ARGS.fail_batch is None or ARGS.fail_batch == b_idx)
                 )
                 if fail_this:
                     fail_nid = None
                     for k_nid, k_spec in prompt.items():
-                        if k_spec.get("class_type") == ARGS.fail_node:
+                        if k_spec.get("class_type") == fail_node_eff:
                             fail_nid = str(k_nid)
                             break
                     if fail_nid is not None:
+                        ex_msg = (
+                            "Allocation on device 0 would exceed allowed memory. (out of memory) "
+                            "(Currently allocated: 3.78 GiB, Requested: 1013.97 MiB, Device limit: 8.00 GiB, "
+                            "Free (according to CUDA): 0 bytes)"
+                            if oom_triggered
+                            else ("Simulated crash in %s" % fail_node_eff)
+                        )
                         with STATE["lock"]:
                             STATE["running"] = [x for x in STATE["running"] if x[1] != cur_pid]
                             STATE["history_prompts"][cur_pid] = [len(STATE["prompts"]), cur_pid, prompt, extra_data]
@@ -310,9 +356,9 @@ class H(BaseHTTPRequestHandler):
                                     ["execution_error", {
                                         "prompt_id": cur_pid,
                                         "node_id": fail_nid,
-                                        "node_type": ARGS.fail_node,
+                                        "node_type": fail_node_eff,
                                         "exception_type": "RuntimeError",
-                                        "exception_message": "Simulated crash in %s" % ARGS.fail_node,
+                                        "exception_message": ex_msg,
                                     }],
                                 ],
                             }
@@ -369,7 +415,7 @@ class H(BaseHTTPRequestHandler):
             self._json({"prompt_id": pid, "number": num, "node_errors": []})
             return
 
-        if ARGS.delay > 0 or ARGS.fail_node or len(batch_pids) > 1:
+        if ARGS.delay > 0 or ARGS.fail_node or getattr(ARGS, "oom_max_width", None) or len(batch_pids) > 1:
             with STATE["lock"]:
                 STATE["running"].append([num, pid, prompt, extra_data])
             threading.Thread(target=_run_job, daemon=True).start()
@@ -384,15 +430,18 @@ class H(BaseHTTPRequestHandler):
                 self._json({
                     "prompts": len(STATE["prompts"]),
                     "interrupts": STATE["interrupts"],
+                    "frees": STATE["frees"],
                     "queue_deletes": list(STATE["queue_deletes"]),
                     "interrupted_pids": sorted(STATE["interrupted_pids"]),
                     "running": len(STATE["running"]),
                 })
             return
         if u.path.startswith("/system_stats"):
+            vt = int(round(float(getattr(ARGS, "vram_total_gb", 8.0)) * (1024 ** 3)))
+            vf = int(round(float(getattr(ARGS, "vram_free_gb", 6.0)) * (1024 ** 3)))
             self._json({
                 "system": {"comfyui_version": "mock"},
-                "devices": [{"name": "MockGPU", "vram_total": 8589934592, "vram_free": 6442450944}],
+                "devices": [{"name": "MockGPU", "vram_total": vt, "vram_free": vf}],
             })
         elif u.path.startswith("/queue"):
             with STATE["lock"]:
@@ -608,6 +657,10 @@ if __name__ == "__main__":
     ap.add_argument("--drop-job", action="store_true")
     ap.add_argument("--batch-chunks", type=int, default=1)
     ap.add_argument("--fail-batch", type=int, default=None)
+    ap.add_argument("--oom-max-width", type=int, default=None)
+    ap.add_argument("--oom-node", default="FILM VFI")
+    ap.add_argument("--vram-total-gb", type=float, default=8.0)
+    ap.add_argument("--vram-free-gb", type=float, default=6.0)
     ap.add_argument("--no-offload-node", action="store_true")
     ap.add_argument("--no-seedvr2-node", action="store_true")
     a = ap.parse_args()
