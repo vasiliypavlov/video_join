@@ -4091,3 +4091,102 @@ def test_audio_silence_bridge_fading_tails_and_xfade(tmp_path):
     assert min_off < 0.03, f"Expected deep fade-tail valley with off, got {min_off}"
     assert min_cut_br > 0.08 and min_cut_br > min_off * 4.0, f"Bridge cut valley remained: {min_cut_br} vs off={min_off}"
     assert min_xf_br > 0.08, f"Bridge xfade valley remained: {min_xf_br}"
+
+
+def test_audio_silence_bridge_catches_short_30ms_aac_edge_in_auto_and_morph(tmp_path):
+    """Auto/morph mode + bridge triggers on >=20ms edge silence (e.g. 30ms AAC priming) and morph_bridge_audio skips micro-silence."""
+    import wave, struct, math, types
+    c1 = str(tmp_path / "m1.mp4")
+    c2 = str(tmp_path / "m2.mp4")
+    jc.run([
+        "ffmpeg", "-y", "-v", "error",
+        "-f", "lavfi", "-i", "color=c=red:s=160x284:r=24:d=2.0",
+        "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=2.0",
+        "-af", "volume=2.5",
+        "-c:v", "libx264", "-crf", "16", "-pix_fmt", "yuv420p",
+        "-c:a", "aac", "-b:a", "192k", "-shortest", c1,
+    ])
+    # c2 has ~30-40ms dead silence at start (0.00..0.03s), mimicking AAC edge priming (< 50ms)
+    jc.run([
+        "ffmpeg", "-y", "-v", "error",
+        "-f", "lavfi", "-i", "color=c=blue:s=160x284:r=24:d=2.0",
+        "-f", "lavfi", "-i", "sine=frequency=554:sample_rate=48000:duration=2.0",
+        "-af", "volume=2.5,volume=0:enable=lt(t\\,0.030)",
+        "-c:v", "libx264", "-crf", "16", "-pix_fmt", "yuv420p",
+        "-c:a", "aac", "-b:a", "192k", "-shortest", c2,
+    ])
+
+    # 1. Even build_morph_bridge_audio alone skips <=80ms dead micro-edge instead of reversing silence to seam
+    w1, w2 = str(tmp_path / "w1.wav"), str(tmp_path / "w2.wav")
+    jc.extract_audio(c1, w1, 2.0)
+    jc.extract_audio(c2, w2, 2.0)
+    zout = str(tmp_path / "z.wav")
+    jc.build_morph_bridge_audio([w1, w2], [(0.0, 2.0), (0.0, 2.0)], 0, 4, 48.0, zout)
+    with wave.open(zout, "rb") as wf:
+        sr, ch, nf = wf.getframerate(), wf.getnchannels(), wf.getnframes()
+        raw = wf.readframes(nf)
+    vals = struct.unpack("<%dh" % (len(raw) // 2), raw)
+    step = int(0.01 * sr) * ch
+    zbins = [math.sqrt(sum(v * v for v in vals[i * step:(i + 1) * step]) / max(1, 32768.0 * 32768.0 * step))
+             for i in range(max(1, len(vals) // step))]
+    assert min(zbins) > 0.08, f"build_morph_bridge_audio dipped on 30ms head silence: {zbins}"
+
+    # 2. Same-plan cut join with --audio-silence bridge catches >=20ms edge silence
+    out_cut = str(tmp_path / "cut_30ms.mp4")
+    r_cut = _run_cli([
+        "join", "--input", c1, c2, "--out", out_cut,
+        "--mode", "cut", "--audio-silence", "bridge", "--auto", "--log", "--lang", "en",
+    ])
+    assert r_cut.returncode == 0, r_cut.stderr + r_cut.stdout
+    rep_cut = json.load(open(str(tmp_path / "cut_30ms.report.json"), encoding="utf-8"))
+    assert rep_cut["seams"][0]["audio"] == "silence_bridge"
+    assert rep_cut["seams"][0]["audio_detail"]["silence_bridged_ms"] >= 20
+
+    # 3. Direct morph seam assembly (mode=auto, action=morph, zone=4 @ 48fps) triggers bridge cleanly
+    from unittest import mock
+    c1_48, c2_48 = str(tmp_path / "m1_48.mp4"), str(tmp_path / "m2_48.mp4")
+    jc.normalize_clip(c1, c1_48, 160, 284, 48.0, "pad", frames=96, interp="dup", src_fps=24.0)
+    jc.normalize_clip(c2, c2_48, 160, 284, 48.0, "pad", frames=96, interp="dup", src_fps=24.0)
+    zone_src = str(tmp_path / "mock_morph_zone.mp4")
+    _make_clip(zone_src, "purple", frames=16, w=160, h=284, fps=48)
+    out_morph = str(tmp_path / "morph_30ms.mp4")
+    args_m = types.SimpleNamespace(
+        mode="auto", seam_mode="auto", seam_vfi="film", auto_cut="auto",
+        fade_ms=400, user_workflow=None, seam_multiplier=None,
+        comfy_input=None, comfy_url="http://127.0.0.1:8188",
+        _vfi_block_reason=None, no_auto_morph=False, seam_preset=None,
+        seam_override=None, seam_length="medium", rife_k=24,
+        no_audio_crossfade=False, audio_mode="auto", audio_fade_ms=None,
+        audio_curve="qsin", dip_ms=60, _dip_ms_explicit=False,
+        morph_audio="auto", audio_silence="bridge", audio_override=None,
+        out=out_morph, workflow=os.path.join(REPO, "video_join_v4_api.json"), keep_temp=False,
+    )
+    rep_m = {"seams": []}
+    seams_m = [{
+        "index": 0, "from": "m1_48.mp4", "to": "m2_48.mp4",
+        "matched": False, "a_index": 95, "b_index": 0,
+        "zncc": 0.92, "ssim": 0.72, "dluma": 2.0,
+        "jump_ratio": 3.0, "ssim_drop": 0.22,
+        "class": "same_plan",
+    }]
+    mtmp = str(tmp_path / "morph_tmp")
+    os.makedirs(mtmp, exist_ok=True)
+    with mock.patch("join_clips.run_seam_interpolation", return_value=zone_src):
+        jc._assemble_segments_and_audio(
+            [c1_48, c2_48], [w1, w2], [96, 96], seams_m, args_m, 48.0,
+            160, 284, mtmp, REPO, rep_m,
+        )
+    assert rep_m["seams"][0]["action"] == "morph"
+    assert rep_m["seams"][0]["audio"] == "silence_bridge"
+    assert rep_m["seams"][0]["audio_detail"]["silence_bridged_ms"] >= 20
+    wm = str(tmp_path / "morph_30ms.wav")
+    jc.extract_audio(out_morph, wm, None)
+    with wave.open(wm, "rb") as wf:
+        sr, ch = wf.getframerate(), wf.getnchannels()
+        wf.setpos(int(1.85 * sr))
+        raw = wf.readframes(int(0.35 * sr))
+    vals = struct.unpack("<%dh" % (len(raw) // 2), raw)
+    step = int(0.01 * sr) * ch
+    mbins = [math.sqrt(sum(v * v for v in vals[i * step:(i + 1) * step]) / max(1, 32768.0 * 32768.0 * step))
+             for i in range(max(1, len(vals) // step))]
+    assert min(mbins) > 0.08, f"Unexpected dip in morph+bridge seam: min={min(mbins)} bins={mbins}"

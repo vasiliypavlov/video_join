@@ -1146,6 +1146,13 @@ def build_morph_bridge_audio(auds, base, seam, zone, fps, out, tail_cap=None, wa
         return out
     a_start, a_end = base[seam]
     b_start, b_end = base[seam + 1]
+    # Пропускаем мёртвые нулевые миллисекунды на краях (AAC-прайминг <= 80 мс), чтобы areverse не дублировал тишину
+    _, _micro_ta, _p75_a = detect_audio_edge_silence(auds[seam], a_start, a_end, bin_ms=10)
+    _micro_hb, _, _p75_b = detect_audio_edge_silence(auds[seam + 1], b_start, b_end, bin_ms=10)
+    if 0.0 < _micro_ta <= 0.08 and (a_end - a_start - _micro_ta) >= max(dur, 0.12):
+        a_end -= _micro_ta
+    if 0.0 < _micro_hb <= 0.08 and (b_end - b_start - _micro_hb) >= max(dur, 0.12):
+        b_start += _micro_hb
     max_tail = tail_cap if tail_cap is not None else dur
     wa = min(dur, max_tail, max(a_end - a_start, 0.0))
     wb = min(dur, max_tail, max(b_end - b_start, 0.0))
@@ -1312,7 +1319,7 @@ def build_compensated_crossfade_audio(aud_a, a_end, aud_b, b_start, dur_ov, out,
 AUDIO_SILENCE_MODES = ("off", "bridge")
 
 
-def detect_audio_edge_silence(wav_path, start_s, end_s, bin_ms=20):
+def detect_audio_edge_silence(wav_path, start_s, end_s, bin_ms=10):
     """Оценивает длительность тишины (в секундах) в начале и в конце участка WAV.
 
     Использует адаптивный порог относительно 75-го перцентиля активного RMS
@@ -1373,7 +1380,7 @@ def detect_audio_edge_silence(wav_path, start_s, end_s, bin_ms=20):
     thr = max(0.004, min(0.085, p75 * 0.28))
     bin_s = step_frames / float(sr)
     min_active_bins = max(2, int(round(0.25 / bin_s)))
-    min_run = 3 if n_bins >= 25 else 2
+    min_run = max(2, int(round(0.04 / bin_s))) if n_bins >= 25 else 2
 
     # Требуем 2-3 подряд активных бина, чтобы единичный щелчок в тишине не сорвал срезку хвоста
     lead_bins = 0
@@ -1413,7 +1420,7 @@ def build_silence_bridge_audio(aud_a, a_end, aud_b, b_start, dur_zone, out,
     avail_a = max(0.0, float(avail_a))
     avail_b = max(0.0, float(avail_b))
 
-    if (trail_a < 0.05 and head_b < 0.05) or avail_a < 0.50 or avail_b < 0.50:
+    if (trail_a + head_b < 0.020) or avail_a < 0.50 or avail_b < 0.50:
         return None, 0.0, 0.0, 0.0, 0.0
 
     max_win_a = min(avail_a * 0.88, max(0.45, avail_a - 0.25)) if avail_a >= 1.20 else avail_a * 0.80
@@ -1439,7 +1446,7 @@ def build_silence_bridge_audio(aud_a, a_end, aud_b, b_start, dur_zone, out,
 
     trim_a = min(trail_a, max_trim_a)
     trim_b = min(head_b, max_trim_b)
-    if trim_a + trim_b < 0.045:
+    if trim_a + trim_b < 0.018:
         return None, 0.0, 0.0, 0.0, 0.0
 
     act_a = max(0.18, win_a - trim_a)
@@ -7534,7 +7541,7 @@ def build_xfade(clips_norm, clips_aud, fps, xfade_ms, tmp, audio_crossfade=True,
             avail_b = spans[i + 1][1] - spans[i + 1][0]
             _, trail_a, _ = detect_audio_edge_silence(clips_aud[i], spans[i][0], orig_spans[i][1])
             head_b, _, _ = detect_audio_edge_silence(clips_aud[i + 1], orig_spans[i + 1][0], spans[i + 1][1])
-            if trail_a >= 0.05 or head_b >= 0.05:
+            if trail_a >= 0.02 or head_b >= 0.02 or (trail_a + head_b) >= 0.025:
                 br_path = os.path.join(tmp, "xf_abridge_%02d.wav" % i)
                 res_br, win_a, win_b, ta_sil, tb_sil = build_silence_bridge_audio(
                     clips_aud[i], orig_spans[i][1], clips_aud[i + 1], orig_spans[i + 1][0],
@@ -8108,7 +8115,7 @@ def _assemble_segments_and_audio(norm, auds, frames, seams, args, fps, width, he
             avail_b = spans[i + 1][1] - spans[i + 1][0]
             _, trail_a, _ = detect_audio_edge_silence(auds[i], spans[i][0], orig_spans[i][1])
             head_b, _, _ = detect_audio_edge_silence(auds[i + 1], orig_spans[i + 1][0], spans[i + 1][1])
-            if trail_a >= 0.05 or head_b >= 0.05:
+            if trail_a >= 0.02 or head_b >= 0.02 or (trail_a + head_b) >= 0.025:
                 use_curve = eff_curve if eff_curve in AUDIO_CURVES else "qsin"
                 des_ov = (eff_ms / 1000.0) if (eff_ms is not None and eff_ms > 0) else None
                 br_path = os.path.join(tmp, "abridge_%02d.wav" % i)
