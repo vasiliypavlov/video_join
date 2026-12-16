@@ -1369,15 +1369,18 @@ def detect_audio_edge_silence(wav_path, start_s, end_s, bin_ms=20):
     if p75 < 0.004:
         return 0.0, 0.0, p75
 
-    thr = max(0.003, min(0.018, p75 * 0.16))
+    # Ловим как полную тишину, так и тихие затухающие кончики (до ~28% активного p75 RMS)
+    thr = max(0.004, min(0.085, p75 * 0.28))
     bin_s = step_frames / float(sr)
     min_active_bins = max(2, int(round(0.25 / bin_s)))
+    min_run = 3 if n_bins >= 25 else 2
 
-    # Требуем 2 подряд активных бина, чтобы единичный щелчок не сбил измерение тишины
+    # Требуем 2-3 подряд активных бина, чтобы единичный щелчок в тишине не сорвал срезку хвоста
     lead_bins = 0
     limit_lead = max(0, n_bins - min_active_bins)
     while lead_bins < limit_lead:
-        if bins[lead_bins] >= thr and (lead_bins + 1 >= n_bins or bins[lead_bins + 1] >= thr):
+        run_end = min(n_bins, lead_bins + min_run)
+        if run_end > lead_bins and all(bins[k] >= thr for k in range(lead_bins, run_end)):
             break
         lead_bins += 1
 
@@ -1385,7 +1388,8 @@ def detect_audio_edge_silence(wav_path, start_s, end_s, bin_ms=20):
     limit_trail = max(0, n_bins - lead_bins - min_active_bins)
     while trail_bins < limit_trail:
         idx = n_bins - 1 - trail_bins
-        if bins[idx] >= thr and (idx - 1 < 0 or bins[idx - 1] >= thr):
+        run_start = max(0, idx - min_run + 1)
+        if all(bins[k] >= thr for k in range(run_start, idx + 1)):
             break
         trail_bins += 1
 
@@ -1395,11 +1399,11 @@ def detect_audio_edge_silence(wav_path, start_s, end_s, bin_ms=20):
 def build_silence_bridge_audio(aud_a, a_end, aud_b, b_start, dur_zone, out,
                                curve="qsin", trail_a=0.0, head_b=0.0,
                                avail_a=0.0, avail_b=0.0, desired_ov=None):
-    """Подтягивает звук через пустые аудио-паузы на стыке БЕЗ срезки кадров видео.
+    """Подтягивает звук через пустые и затухающие аудио-паузы на стыке БЕЗ срезки кадров видео.
 
-    Вырезает обнаруженную паузу в хвосте A и/или начале B и плавно компенсирует
-    окно примыкания вперёд через WSOLA atempo (>= 0.55x) с нахлёстным кросс-фейдом,
-    сохраняя суммарную длину строго равной win_a + dur_zone + win_b (рассинхрона нет).
+    Вырезает обнаруженную тишину/затухающий хвост в конце A и/или начале B и плавно
+    компенсирует окно примыкания через многоступенчатый WSOLA atempo (>= 0.42x) с
+    постоянно-мощностным нахлёстным кросс-фейдом, сохраняя длину win_a + dur_zone + win_b.
     Возвращает (out, win_a, win_b, trim_a, trim_b) или (None, 0, 0, 0, 0).
     """
     c = curve if curve in AUDIO_CURVES else "qsin"
@@ -1412,32 +1416,36 @@ def build_silence_bridge_audio(aud_a, a_end, aud_b, b_start, dur_zone, out,
     if (trail_a < 0.05 and head_b < 0.05) or avail_a < 0.50 or avail_b < 0.50:
         return None, 0.0, 0.0, 0.0, 0.0
 
-    if desired_ov is not None and desired_ov > 0:
-        ov = max(0.08, min(0.80, float(desired_ov)))
-    else:
-        ov = max(0.18, min(0.55, 0.20 + 0.35 * (trail_a + head_b) + 0.35 * dur_zone))
-
-    win_a = min(avail_a * 0.60, max(0.90, trail_a * 2.4 + 0.45))
-    win_b = min(avail_b * 0.60, max(0.90, head_b * 2.4 + 0.45))
+    max_win_a = min(avail_a * 0.88, max(0.45, avail_a - 0.25)) if avail_a >= 1.20 else avail_a * 0.80
+    max_win_b = min(avail_b * 0.88, max(0.45, avail_b - 0.25)) if avail_b >= 1.20 else avail_b * 0.80
+    win_a = min(max_win_a, max(1.05, trail_a * 2.30 + 0.70))
+    win_b = min(max_win_b, max(1.05, head_b * 2.30 + 0.70))
     if win_a < 0.40 or win_b < 0.40:
         return None, 0.0, 0.0, 0.0, 0.0
+
+    if desired_ov is not None and desired_ov > 0:
+        ov = max(0.08, min(0.85, float(desired_ov)))
+    else:
+        ov = max(0.24, min(0.65, 0.22 + 0.28 * (trail_a + head_b) + 0.35 * dur_zone))
+    ov = min(ov, min(win_a, win_b) * 0.60)
 
     half_ext = (dur_zone + ov) * 0.5
     out_a = win_a + half_ext
     out_b = win_b + half_ext
-    r_min = 0.55
-    max_trim_a = max(0.0, min(0.95, win_a - max(0.25, r_min * (out_a + 0.015))))
-    max_trim_b = max(0.0, min(0.95, win_b - max(0.25, r_min * (out_b + 0.015))))
+    ov = min(ov, min(out_a, out_b) * 0.85)
+    r_min = 0.42
+    max_trim_a = max(0.0, min(2.60, win_a - max(0.22, r_min * (out_a + 0.012))))
+    max_trim_b = max(0.0, min(2.60, win_b - max(0.22, r_min * (out_b + 0.012))))
 
     trim_a = min(trail_a, max_trim_a)
     trim_b = min(head_b, max_trim_b)
     if trim_a + trim_b < 0.045:
         return None, 0.0, 0.0, 0.0, 0.0
 
-    act_a = max(0.20, win_a - trim_a)
-    act_b = max(0.20, win_b - trim_b)
-    r_a = max(0.35, min(1.0, act_a / (out_a + 0.012)))
-    r_b = max(0.35, min(1.0, act_b / (out_b + 0.012)))
+    act_a = max(0.18, win_a - trim_a)
+    act_b = max(0.18, win_b - trim_b)
+    r_a = max(0.25, min(1.0, act_a / (out_a + 0.010)))
+    r_b = max(0.25, min(1.0, act_b / (out_b + 0.010)))
     out_dur = win_a + dur_zone + win_b
 
     fmt = "aresample=%d,aformat=channel_layouts=%s" % (AUDIO_RATE, AUDIO_CHANNELS)
@@ -7489,16 +7497,15 @@ def build_segments(clips_norm, frames, seams, keep, fps, tmp, zones):
 
 
 def build_xfade(clips_norm, clips_aud, fps, xfade_ms, tmp, audio_crossfade=True,
-                audio_mode="auto", audio_fade_ms=None, audio_curve="qsin"):
-    """Кросс-фейд по цепочке одним графом ffmpeg: видео - xfade, звук - acrossfade / dip / cut."""
+                audio_mode="auto", audio_fade_ms=None, audio_curve="qsin",
+                audio_silence="off", bridge_report=None):
+    """Кросс-фейд по цепочке одним графом ffmpeg: видео - xfade, звук - acrossfade / dip / cut / silence_bridge."""
     n = len(clips_norm)
     dur = xfade_ms / 1000.0
     curve = audio_curve if audio_curve in AUDIO_CURVES else "qsin"
     eff_mode = "cut" if (not audio_crossfade or audio_mode == "cut") else audio_mode
     inputs = []
     for c in clips_norm:
-        inputs += ["-i", c]
-    for c in clips_aud:
         inputs += ["-i", c]
     durs = [ffprobe(c)["duration"] for c in clips_norm]
     parts = []
@@ -7512,6 +7519,81 @@ def build_xfade(clips_norm, clips_aud, fps, xfade_ms, tmp, audio_crossfade=True,
     if n == 1:
         parts.append("[0:v]null[vout]")
         cur = "vout"
+
+    if audio_silence == "bridge" and eff_mode != "cut" and n > 1:
+        half = dur / 2.0
+        spans = [[half if i > 0 else 0.0, max(half if i > 0 else 0.0, durs[i] - (half if i < n - 1 else 0.0))] for i in range(n)]
+        orig_spans = [tuple(sp) for sp in spans]
+        br_seams = {}
+        des_ov = (audio_fade_ms / 1000.0) if (audio_fade_ms is not None and audio_fade_ms > 0) else None
+        fallback_ov = min(dur, max(0.01, audio_fade_ms / 1000.0)) if (audio_fade_ms is not None and audio_fade_ms > 0) else (
+            min(MAX_AUDIO_OVERLAP_S, dur) if dur > 0.42 else dur
+        )
+        for i in range(n - 1):
+            avail_a = spans[i][1] - spans[i][0]
+            avail_b = spans[i + 1][1] - spans[i + 1][0]
+            _, trail_a, _ = detect_audio_edge_silence(clips_aud[i], spans[i][0], orig_spans[i][1])
+            head_b, _, _ = detect_audio_edge_silence(clips_aud[i + 1], orig_spans[i + 1][0], spans[i + 1][1])
+            if trail_a >= 0.05 or head_b >= 0.05:
+                br_path = os.path.join(tmp, "xf_abridge_%02d.wav" % i)
+                res_br, win_a, win_b, ta_sil, tb_sil = build_silence_bridge_audio(
+                    clips_aud[i], orig_spans[i][1], clips_aud[i + 1], orig_spans[i + 1][0],
+                    0.0, br_path, curve=curve, trail_a=trail_a, head_b=head_b,
+                    avail_a=avail_a, avail_b=avail_b, desired_ov=des_ov,
+                )
+                if res_br:
+                    spans[i][1] -= win_a
+                    spans[i + 1][0] += win_b
+                    br_seams[i] = res_br
+                    if bridge_report is not None:
+                        bridge_report[i] = {
+                            "mode": eff_mode, "ms": xfade_ms, "curve": curve,
+                            "tail_sil_ms": int(round(trail_a * 1000)),
+                            "head_sil_ms": int(round(head_b * 1000)),
+                            "silence_bridged_ms": int(round((ta_sil + tb_sil) * 1000)),
+                        }
+                    print(_msg(
+                        "  seam %d -> %d: audio bridge - pulled %.0f ms tail + %.0f ms head (0 video frames cut)"
+                        % (i + 1, i + 2, ta_sil * 1000.0, tb_sil * 1000.0),
+                        "  стык %d -> %d: аудио-подтяжка - сжато %.0f мс хвоста + %.0f мс начала (кадры видео не режутся)"
+                        % (i + 1, i + 2, ta_sil * 1000.0, tb_sil * 1000.0),
+                    ))
+                    continue
+            if eff_mode != "dip" and fallback_ov >= 0.008:
+                cf_path = os.path.join(tmp, "xf_acomp_%02d.wav" % i)
+                res_cf, ta_c, tb_c, _ = build_compensated_crossfade_audio(
+                    clips_aud[i], orig_spans[i][1], clips_aud[i + 1], orig_spans[i + 1][0],
+                    fallback_ov, cf_path, curve=curve, slack_b=0.0,
+                    avail_a=avail_a, avail_b=avail_b,
+                )
+                if res_cf:
+                    spans[i][1] -= ta_c
+                    spans[i + 1][0] += tb_c
+                    br_seams[i] = res_cf
+        asegs = []
+        for i in range(n):
+            st, en = spans[i]
+            if en > st:
+                a_p = os.path.join(tmp, "xf_aseg_%02d.wav" % i)
+                trim_audio(clips_aud[i], a_p, st, en - st)
+                asegs.append(a_p)
+            if i < n - 1 and i in br_seams:
+                asegs.append(br_seams[i])
+        aud_merged = concat_files(asegs, os.path.join(tmp, "xf_audio.wav"), "audio")
+        inputs += ["-i", aud_merged]
+        aud_idx = n
+        parts.append("[%d:a]anull[aout]" % aud_idx)
+        graph = ";".join(parts)
+        out = os.path.join(tmp, "xfade.mp4")
+        cmd = ["ffmpeg", "-y", "-v", "error"] + inputs + [
+            "-filter_complex", graph, "-map", "[%s]" % cur, "-map", "[aout]",
+            "-c:v", "libx264", "-crf", "16", "-preset", "veryfast", "-pix_fmt", "yuv420p",
+            "-c:a", "aac", "-b:a", "192k", out]
+        run(cmd)
+        return out
+
+    for c in clips_aud:
+        inputs += ["-i", c]
     if eff_mode == "cut" and n > 1:
         half = dur / 2.0
         achains = []
@@ -8026,8 +8108,8 @@ def _assemble_segments_and_audio(norm, auds, frames, seams, args, fps, width, he
             avail_b = spans[i + 1][1] - spans[i + 1][0]
             _, trail_a, _ = detect_audio_edge_silence(auds[i], spans[i][0], orig_spans[i][1])
             head_b, _, _ = detect_audio_edge_silence(auds[i + 1], orig_spans[i + 1][0], spans[i + 1][1])
-            if trail_a >= 0.06 or head_b >= 0.06:
-                use_curve = eff_curve if eff_curve in AUDIO_CURVES else ("tri" if s.get("class") == "same_plan" else "qsin")
+            if trail_a >= 0.05 or head_b >= 0.05:
+                use_curve = eff_curve if eff_curve in AUDIO_CURVES else "qsin"
                 des_ov = (eff_ms / 1000.0) if (eff_ms is not None and eff_ms > 0) else None
                 br_path = os.path.join(tmp, "abridge_%02d.wav" % i)
                 res_br, win_a, win_b, ta_sil, tb_sil = build_silence_bridge_audio(
@@ -8050,6 +8132,12 @@ def _assemble_segments_and_audio(norm, auds, frames, seams, args, fps, width, he
                         "head_sil_ms": int(round(head_b * 1000)),
                         "silence_bridged_ms": int(round((ta_sil + tb_sil) * 1000)),
                     }
+                    print(_msg(
+                        "  seam %d -> %d: audio bridge - pulled %.0f ms tail + %.0f ms head (0 video frames cut)"
+                        % (i + 1, i + 2, ta_sil * 1000.0, tb_sil * 1000.0),
+                        "  стык %d -> %d: аудио-подтяжка - сжато %.0f мс хвоста + %.0f мс начала (кадры видео не режутся)"
+                        % (i + 1, i + 2, ta_sil * 1000.0, tb_sil * 1000.0),
+                    ))
                     continue
 
         if s["zone"]:
@@ -8927,19 +9015,33 @@ def join(args):
             if single_smooth_seams is not None:
                 report["seams"] = single_smooth_seams
         elif args.mode == "xfade" and not getattr(args, "interactive", False):
+            xf_sil_mode = getattr(args, "audio_silence", "off") or "off"
+            xf_br_rep = {}
             tmpout = build_xfade(
                 norm, auds, fps, args.xfade_ms, tmp,
                 audio_crossfade=audio_cf,
                 audio_mode=getattr(args, "audio_mode", "auto"),
                 audio_fade_ms=getattr(args, "audio_fade_ms", None),
                 audio_curve=getattr(args, "audio_curve", "qsin"),
+                audio_silence=xf_sil_mode,
+                bridge_report=xf_br_rep,
             )
             ensure_parent_dir(args.out)
             final = os.path.abspath(args.out)
             shutil.copyfile(tmpout, final)
-            for s in seams:
+            report["audio"] = {
+                "mode": getattr(args, "audio_mode", "auto") or "auto",
+                "fade_ms": getattr(args, "audio_fade_ms", None),
+                "curve": getattr(args, "audio_curve", "qsin") or "qsin",
+                "audio_silence": xf_sil_mode,
+            }
+            for si, s in enumerate(seams):
                 s["action"] = "crossfade"
-                s["audio"] = "crossfade" if audio_cf else "hard_cut"
+                if si in xf_br_rep:
+                    s["audio"] = "silence_bridge"
+                    s["audio_detail"] = xf_br_rep[si]
+                else:
+                    s["audio"] = "crossfade" if audio_cf else "hard_cut"
             report["seams"] = seams
             report["note"] = _msg(
                 "%d ms crossfade at each seam%s" % (args.xfade_ms, "" if audio_cf else " (audio crossfade off)"),

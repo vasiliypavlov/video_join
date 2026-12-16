@@ -4020,3 +4020,74 @@ def test_upscale_nearest_standard_resolution_and_vertical_fit_menu(tmp_path, cap
     fit_lines = [ln.strip() for ln in out.splitlines() if any(ln.strip().startswith(f"{k}) ") for k in range(1, 8))]
     for prefix in ("1) crop center", "2) crop top", "3) crop bottom", "4) pad (bars)", "5) blur", "6) stretch"):
         assert any(ln == prefix for ln in fit_lines), f"Expected standalone line '{prefix}' in {fit_lines}"
+
+
+def test_audio_silence_bridge_fading_tails_and_xfade(tmp_path):
+    """Bridge trims gradual exponential fading tails (>0.95s) without stretching valleys, and works in --mode xfade."""
+    import wave, struct, math
+    c1 = str(tmp_path / "fade_tail.mp4")
+    c2 = str(tmp_path / "fade_head.mp4")
+    # c1: 72 frames (3.0s) @ 24fps; loud 440Hz until t=1.65s, then 1.35s exponential fade-out tail
+    jc.run([
+        "ffmpeg", "-y", "-v", "error",
+        "-f", "lavfi", "-i", "color=c=red:s=160x284:r=24:d=3.0",
+        "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=3.0",
+        "-af", "volume=2.5,afade=t=out:st=1.65:d=1.35:curve=exp",
+        "-c:v", "libx264", "-crf", "16", "-pix_fmt", "yuv420p",
+        "-c:a", "aac", "-b:a", "192k", "-shortest", c1,
+    ])
+    # c2: 72 frames (3.0s) @ 24fps; 1.25s exponential fade-in head from quiet, then loud 554Hz
+    jc.run([
+        "ffmpeg", "-y", "-v", "error",
+        "-f", "lavfi", "-i", "color=c=blue:s=160x284:r=24:d=3.0",
+        "-f", "lavfi", "-i", "sine=frequency=554:sample_rate=48000:duration=3.0",
+        "-af", "volume=2.5,afade=t=in:st=0.0:d=1.25:curve=exp",
+        "-c:v", "libx264", "-crf", "16", "-pix_fmt", "yuv420p",
+        "-c:a", "aac", "-b:a", "192k", "-shortest", c2,
+    ])
+
+    def _window_min_rms(mp4, t0, t1, bin_s=0.10):
+        w = str(tmp_path / (os.path.basename(mp4) + "_chk.wav"))
+        jc.run(["ffmpeg", "-y", "-v", "error", "-i", mp4, "-vn",
+                "-af", "aresample=48000,aformat=channel_layouts=stereo", "-c:a", "pcm_s16le", w])
+        with wave.open(w, "rb") as wf:
+            sr, ch = wf.getframerate(), wf.getnchannels()
+            wf.setpos(int(t0 * sr))
+            raw = wf.readframes(int((t1 - t0) * sr))
+        vals = struct.unpack("<%dh" % (len(raw) // 2), raw)
+        step = int(bin_s * sr) * ch
+        bins = [
+            math.sqrt(sum(v * v for v in vals[i * step:(i + 1) * step]) / max(1, 32768.0 * 32768.0 * step))
+            for i in range(max(1, len(vals) // step))
+        ]
+        return min(bins)
+
+    out_cut_off = str(tmp_path / "f_cut_off.mp4")
+    out_cut_br = str(tmp_path / "f_cut_br.mp4")
+    out_xf_br = str(tmp_path / "f_xf_br.mp4")
+
+    for cmd, _out in (
+        (["join", "--input", c1, c2, "--out", out_cut_off, "--mode", "cut", "--audio-silence", "off", "--auto", "--log", "--lang", "en"], out_cut_off),
+        (["join", "--input", c1, c2, "--out", out_cut_br, "--mode", "cut", "--audio-silence", "bridge", "--auto", "--log", "--lang", "en"], out_cut_br),
+        (["join", "--input", c1, c2, "--out", out_xf_br, "--mode", "xfade", "--xfade-ms", "125", "--audio-silence", "bridge", "--auto", "--log", "--lang", "en"], out_xf_br),
+    ):
+        r = _run_cli(cmd)
+        assert r.returncode == 0, r.stderr + r.stdout
+
+    rep_cut = json.load(open(str(tmp_path / "f_cut_br.report.json"), encoding="utf-8"))
+    rep_xf = json.load(open(str(tmp_path / "f_xf_br.report.json"), encoding="utf-8"))
+    # Exact video frames preserved
+    assert rep_cut["output"]["frames"] == 144
+    assert abs(jc.ffprobe(out_cut_br)["duration"] - 6.0) < 0.04
+    assert rep_cut["seams"][0]["audio"] == "silence_bridge"
+    assert rep_cut["seams"][0]["audio_detail"]["silence_bridged_ms"] >= 1800
+    assert rep_xf["seams"][0]["audio"] == "silence_bridge"
+    assert rep_xf["seams"][0]["audio_detail"]["silence_bridged_ms"] >= 1600
+    assert abs(jc.ffprobe(out_xf_br)["duration"] - (rep_xf["output"]["frames"] / 24.0)) < 0.05
+
+    min_off = _window_min_rms(out_cut_off, 2.2, 3.8)
+    min_cut_br = _window_min_rms(out_cut_br, 2.2, 3.8)
+    min_xf_br = _window_min_rms(out_xf_br, 2.2, 3.6)
+    assert min_off < 0.03, f"Expected deep fade-tail valley with off, got {min_off}"
+    assert min_cut_br > 0.08 and min_cut_br > min_off * 4.0, f"Bridge cut valley remained: {min_cut_br} vs off={min_off}"
+    assert min_xf_br > 0.08, f"Bridge xfade valley remained: {min_xf_br}"
