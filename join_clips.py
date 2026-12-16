@@ -603,26 +603,68 @@ def frame_luma(path, width, height):
     return [float(sum(data[i * n:(i + 1) * n])) / n for i in range(count)]
 
 
-def black_trim_range(path, width, height, thresh=18.0, frames=None):
-    """Диапазон кадров [start, end) без чёрных "голов" и "хвостов".
+def _is_empty_black_frame(frame_bytes, mean_val, thresh):
+    """Проверяет, является ли тёмный кадр пустым чёрным padding-ом (а не затуханием/тёмной сценой).
 
-    Некоторые генераторы добивают ролик чёрными кадрами (padding). Такой хвост
-    попадает в финал и даёт чёрный экран на склейке - его надо убрать.
-
-    frames - точное число кадров в ролике. Если декод отдаёт другое число
-    кадров, индексы обрезки неверны и резать нельзя - возвращаем ролик целиком.
+    Учитывает не только среднюю яркость, но и наличие бликов/деталей (p99 и max):
+    настоящий fade-out (напр. светящиеся объекты на тёмном фоне) имеет высокий
+    p99/max и не обрезается; режется только реально пустой плоский чёрный кадр.
     """
-    means = frame_luma(path, width, height)
-    n = len(means)
+    if thresh <= 0.0 or mean_val >= thresh:
+        return False
+    mx_limit = max(20.0, float(thresh) * 1.35)
+    p99_limit = max(10.0, float(thresh) * 0.65)
+    if np is not None:
+        arr = np.frombuffer(frame_bytes, dtype=np.uint8)
+        mx = float(arr.max()) if arr.size else 0.0
+        if mx > mx_limit:
+            return False
+        p99 = float(np.percentile(arr, 99)) if arr.size else 0.0
+        return p99 <= p99_limit
+    if not frame_bytes:
+        return True
+    mx = max(frame_bytes)
+    if mx > mx_limit:
+        return False
+    samp = frame_bytes[::4] if len(frame_bytes) >= 4 else frame_bytes
+    s = sorted(samp)
+    p99 = float(s[min(len(s) - 1, int(len(s) * 0.99))])
+    return p99 <= p99_limit
+
+
+def black_trim_range(path, width, height, thresh=18.0, frames=None):
+    """Диапазон кадров [start, end) без пустых чёрных "голов" и "хвостов".
+
+    Некоторые генераторы добивают ролик чёрными кадрами (padding). В отличие от
+    наивного порога по средней яркости, дополнительно проверяет отсутствие
+    ярких деталей/бликов (p99/max), чтобы не срезать тёмные сцены и плавный fade-out.
+    """
+    w, h = _small_dims((width, height))
+    data = decode_frames(path, vf="scale=%d:%d" % (w, h), pix_fmt="gray")
+    px = w * h
+    n = len(data) // px if px > 0 else 0
     if n == 0:
         return 0, 0
     if frames is not None and n != frames:
         return 0, frames
+
+    def _mean_at(idx):
+        fr = data[idx * px:(idx + 1) * px]
+        if np is not None:
+            return fr, float(np.frombuffer(fr, dtype=np.uint8).mean())
+        return fr, float(sum(fr)) / px
+
     start = 0
-    while start < n and means[start] < thresh:
+    while start < n:
+        fr, m = _mean_at(start)
+        if not _is_empty_black_frame(fr, m, thresh):
+            break
         start += 1
     end = n
-    while end > start and means[end - 1] < thresh:
+    while end > start:
+        fr, m = _mean_at(end - 1)
+        if not _is_empty_black_frame(fr, m, thresh):
+            break
         end -= 1
     if start >= end:                      # ролик целиком чёрный
         return 0, max(1, n)
@@ -1265,6 +1307,172 @@ def build_compensated_crossfade_audio(aud_a, a_end, aud_b, b_start, dur_ov, out,
             eff_ov, c, c, out_dur),
          "-map", "[a]", "-c:a", "pcm_s16le", out])
     return out, win_a, win_b, eff_ov
+
+
+AUDIO_SILENCE_MODES = ("off", "bridge")
+
+
+def detect_audio_edge_silence(wav_path, start_s, end_s, bin_ms=20):
+    """Оценивает длительность тишины (в секундах) в начале и в конце участка WAV.
+
+    Использует адаптивный порог относительно 75-го перцентиля активного RMS
+    отрезка, чтобы корректно ловить затухающие/пустые хвосты без зависимости от numpy.
+    Возвращает (lead_s, trail_s, active_p75).
+    """
+    import struct, wave
+    span = max(0.0, float(end_s) - float(start_s))
+    if span < 0.12 or not wav_path or not os.path.exists(wav_path):
+        return 0.0, 0.0, 0.0
+    try:
+        with wave.open(wav_path, "rb") as w:
+            sr = w.getframerate() or AUDIO_RATE
+            ch = w.getnchannels() or 1
+            n_total = w.getnframes()
+            i0 = max(0, min(n_total, int(round(float(start_s) * sr))))
+            i1 = max(i0, min(n_total, int(round(float(end_s) * sr))))
+            cnt = i1 - i0
+            if cnt <= 0:
+                return 0.0, 0.0, 0.0
+            w.setpos(i0)
+            raw = w.readframes(cnt)
+    except Exception:
+        return 0.0, 0.0, 0.0
+    if not raw:
+        return 0.0, 0.0, 0.0
+
+    step_frames = max(1, int(round(sr * (bin_ms / 1000.0))))
+    step_samples = step_frames * ch
+    if np is not None:
+        arr = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
+        n_bins = len(arr) // step_samples
+        if n_bins < 4:
+            return 0.0, 0.0, 0.0
+        blocks = arr[: n_bins * step_samples].reshape(n_bins, step_samples)
+        bins = [float(x) for x in np.sqrt(np.mean(blocks * blocks, axis=1))]
+    else:
+        vals = struct.unpack("<%dh" % (len(raw) // 2), raw)
+        n_bins = len(vals) // step_samples
+        if n_bins < 4:
+            return 0.0, 0.0, 0.0
+        bins = []
+        inv = 1.0 / (32768.0 * 32768.0 * step_samples)
+        for bi in range(n_bins):
+            off = bi * step_samples
+            chunk = vals[off : off + step_samples]
+            sq = sum(v * v for v in chunk)
+            bins.append(math.sqrt(sq * inv))
+
+    nz = sorted(x for x in bins if x > 0.0004)
+    if not nz:
+        return 0.0, 0.0, 0.0
+    p75 = nz[min(len(nz) - 1, int(len(nz) * 0.75))]
+    if p75 < 0.004:
+        return 0.0, 0.0, p75
+
+    thr = max(0.003, min(0.018, p75 * 0.16))
+    bin_s = step_frames / float(sr)
+    min_active_bins = max(2, int(round(0.25 / bin_s)))
+
+    # Требуем 2 подряд активных бина, чтобы единичный щелчок не сбил измерение тишины
+    lead_bins = 0
+    limit_lead = max(0, n_bins - min_active_bins)
+    while lead_bins < limit_lead:
+        if bins[lead_bins] >= thr and (lead_bins + 1 >= n_bins or bins[lead_bins + 1] >= thr):
+            break
+        lead_bins += 1
+
+    trail_bins = 0
+    limit_trail = max(0, n_bins - lead_bins - min_active_bins)
+    while trail_bins < limit_trail:
+        idx = n_bins - 1 - trail_bins
+        if bins[idx] >= thr and (idx - 1 < 0 or bins[idx - 1] >= thr):
+            break
+        trail_bins += 1
+
+    return lead_bins * bin_s, trail_bins * bin_s, p75
+
+
+def build_silence_bridge_audio(aud_a, a_end, aud_b, b_start, dur_zone, out,
+                               curve="qsin", trail_a=0.0, head_b=0.0,
+                               avail_a=0.0, avail_b=0.0, desired_ov=None):
+    """Подтягивает звук через пустые аудио-паузы на стыке БЕЗ срезки кадров видео.
+
+    Вырезает обнаруженную паузу в хвосте A и/или начале B и плавно компенсирует
+    окно примыкания вперёд через WSOLA atempo (>= 0.55x) с нахлёстным кросс-фейдом,
+    сохраняя суммарную длину строго равной win_a + dur_zone + win_b (рассинхрона нет).
+    Возвращает (out, win_a, win_b, trim_a, trim_b) или (None, 0, 0, 0, 0).
+    """
+    c = curve if curve in AUDIO_CURVES else "qsin"
+    dur_zone = max(0.0, float(dur_zone))
+    trail_a = max(0.0, float(trail_a))
+    head_b = max(0.0, float(head_b))
+    avail_a = max(0.0, float(avail_a))
+    avail_b = max(0.0, float(avail_b))
+
+    if (trail_a < 0.05 and head_b < 0.05) or avail_a < 0.50 or avail_b < 0.50:
+        return None, 0.0, 0.0, 0.0, 0.0
+
+    if desired_ov is not None and desired_ov > 0:
+        ov = max(0.08, min(0.80, float(desired_ov)))
+    else:
+        ov = max(0.18, min(0.55, 0.20 + 0.35 * (trail_a + head_b) + 0.35 * dur_zone))
+
+    win_a = min(avail_a * 0.60, max(0.90, trail_a * 2.4 + 0.45))
+    win_b = min(avail_b * 0.60, max(0.90, head_b * 2.4 + 0.45))
+    if win_a < 0.40 or win_b < 0.40:
+        return None, 0.0, 0.0, 0.0, 0.0
+
+    half_ext = (dur_zone + ov) * 0.5
+    out_a = win_a + half_ext
+    out_b = win_b + half_ext
+    r_min = 0.55
+    max_trim_a = max(0.0, min(0.95, win_a - max(0.25, r_min * (out_a + 0.015))))
+    max_trim_b = max(0.0, min(0.95, win_b - max(0.25, r_min * (out_b + 0.015))))
+
+    trim_a = min(trail_a, max_trim_a)
+    trim_b = min(head_b, max_trim_b)
+    if trim_a + trim_b < 0.045:
+        return None, 0.0, 0.0, 0.0, 0.0
+
+    act_a = max(0.20, win_a - trim_a)
+    act_b = max(0.20, win_b - trim_b)
+    r_a = max(0.35, min(1.0, act_a / (out_a + 0.012)))
+    r_b = max(0.35, min(1.0, act_b / (out_b + 0.012)))
+    out_dur = win_a + dur_zone + win_b
+
+    fmt = "aresample=%d,aformat=channel_layouts=%s" % (AUDIO_RATE, AUDIO_CHANNELS)
+    declick_tail = min(0.014, act_b * 0.20, out_b * 0.20)
+    inputs = [
+        "-ss", "%.6f" % max(a_end - win_a, 0.0), "-t", "%.6f" % act_a, "-i", aud_a,
+        "-ss", "%.6f" % (b_start + trim_b), "-t", "%.6f" % act_b, "-i", aud_b,
+    ]
+    parts = [
+        "[0:a]%s,%s,apad=whole_dur=%.6f,atrim=0:%.6f,asetpts=PTS-STARTPTS[sa]"
+        % (fmt, _atempo_chain(r_a), out_a, out_a),
+    ]
+    if declick_tail >= 0.005:
+        inputs += [
+            "-ss", "%.6f" % max(b_start + win_b - declick_tail, b_start), "-t", "%.6f" % declick_tail, "-i", aud_b,
+        ]
+        parts.append(
+            "[1:a]%s,%s,apad=whole_dur=%.6f,atrim=0:%.6f,asetpts=PTS-STARTPTS[sb_raw]"
+            % (fmt, _atempo_chain(r_b), out_b, out_b)
+        )
+        parts.append("[2:a]%s,asetpts=PTS-STARTPTS[sb_end]" % fmt)
+        parts.append("[sb_raw][sb_end]acrossfade=d=%.6f:c1=tri:c2=tri[sb]" % declick_tail)
+    else:
+        parts.append(
+            "[1:a]%s,%s,apad=whole_dur=%.6f,atrim=0:%.6f,asetpts=PTS-STARTPTS[sb]"
+            % (fmt, _atempo_chain(r_b), out_b, out_b)
+        )
+    parts.append(
+        "[sa][sb]acrossfade=d=%.6f:c1=%s:c2=%s,atrim=0:%.6f[a]"
+        % (ov, c, c, out_dur)
+    )
+    run(["ffmpeg", "-y", "-v", "error"] + inputs + [
+        "-filter_complex", ";".join(parts), "-map", "[a]", "-c:a", "pcm_s16le", out
+    ])
+    return out, win_a, win_b, trim_a, trim_b
 
 
 def parse_audio_overrides(spec):
@@ -3605,15 +3813,55 @@ def resolve_rcas_strength(rcas_arg, src, src_w, src_h, target_w, target_h, backe
     return round(max(0.0, min(2.0, val)), 3)
 
 
+def _standard_upscale_tiers(src_w, src_h):
+    """Возвращает стандартные целевые разрешения [(w, h, label), ...] для ориентации ролика."""
+    sw = max(16, int(src_w or 720))
+    sh = max(16, int(src_h or 1280))
+    src_ar = sw / float(sh)
+    if sh > sw:
+        # Вертикальные стандарты: 9:16 и ближе к 3:4 / 4:5 (если клип шире)
+        pools = {
+            720: [(720, 1280, "720p"), (720, 960, "720p 3:4")],
+            1080: [(1080, 1920, "1080p"), (1080, 1440, "1080p 3:4"), (1080, 1350, "1080p 4:5")],
+            1440: [(1440, 2560, "1440p 2K"), (1440, 1920, "1440p 3:4")],
+            2160: [(2160, 3840, "2160p 4K"), (2160, 2880, "2160p 3:4")],
+        }
+    elif sw > sh:
+        pools = {
+            720: [(1280, 720, "720p"), (960, 720, "720p 4:3")],
+            1080: [(1920, 1080, "1080p"), (1440, 1080, "1080p 4:3")],
+            1440: [(2560, 1440, "1440p 2K"), (1920, 1440, "1440p 4:3")],
+            2160: [(3840, 2160, "2160p 4K"), (2880, 2160, "2160p 4:3")],
+        }
+    else:
+        pools = {
+            720: [(720, 720, "720p 1:1")],
+            1080: [(1080, 1080, "1080p 1:1")],
+            1440: [(1440, 1440, "1440p 1:1")],
+            2160: [(2160, 2160, "2160p 1:1")],
+        }
+    out = {}
+    for tier, cands in pools.items():
+        best = min(cands, key=lambda c: abs((c[0] / float(c[1])) - src_ar))
+        out[tier] = best
+    return out
+
+
 def _default_upscale_size(src_w, src_h):
-    """Целевое разрешение по умолчанию для отдельной команды upscale."""
+    """Ближайшее стандартное целевое разрешение для команды upscale (напр. 720x1310 -> 1080x1920)."""
     sw = max(16, int(src_w or 720))
     sh = max(16, int(src_h or 1280))
     min_d = min(sw, sh)
-    target_min = 1080 if min_d < 1080 else 2160
-    scale = float(target_min) / float(min_d)
-    tw = max(16, int(round(sw * scale / 2.0)) * 2)
-    th = max(16, int(round(sh * scale / 2.0)) * 2)
+    tiers = _standard_upscale_tiers(sw, sh)
+    if min_d < 640:
+        tier = 720
+    elif min_d < 1080:
+        tier = 1080
+    elif min_d < 1440:
+        tier = 1440
+    else:
+        tier = 2160
+    tw, th, _ = tiers[tier]
     return tw, th
 
 
@@ -5093,16 +5341,23 @@ def prompt_upscale_dialog(infos, args, here, lang="en"):
 
     eof_hit = False
     if need_wh:
-        s1440 = 1440.0 / float(max(1, min(ref_w, ref_h)))
-        cand_1440 = (max(16, int(round(ref_w * s1440 / 2.0)) * 2), max(16, int(round(ref_h * s1440 / 2.0)) * 2))
+        min_ref = max(1, min(ref_w, ref_h))
+        tiers = _standard_upscale_tiers(ref_w, ref_h)
+        s_def = float(min(width, height)) / float(min_ref)
+        cand_prop = (max(16, int(round(ref_w * s_def / 2.0)) * 2), max(16, int(round(ref_h * s_def / 2.0)) * 2))
         cand_2x = (max(16, int(round(ref_w * 2.0 / 2.0)) * 2), max(16, int(round(ref_h * 2.0 / 2.0)) * 2))
+        def_lbl = _tr(lang, "default, nearest standard", "по умолч., ближайший стандарт")
+        raw_cands = [((width, height), def_lbl)]
+        if cand_prop != (width, height):
+            raw_cands.append((cand_prop, _tr(lang, "proportional", "пропорционально")))
+        for tier_key in (1080, 1440, 2160):
+            tw_t, th_t, t_lbl = tiers[tier_key]
+            if (tw_t, th_t) != (width, height) and (tw_t >= ref_w or th_t >= ref_h):
+                raw_cands.append(((tw_t, th_t), t_lbl))
+        raw_cands.append((cand_2x, "2x"))
         cands = []
         seen_wh = set()
-        for wh, lbl in (
-            ((width, height), _tr(lang, "default", "по умолч.")),
-            (cand_1440, "1440p"),
-            (cand_2x, "2x"),
-        ):
+        for wh, lbl in raw_cands:
             if wh not in seen_wh:
                 seen_wh.add(wh)
                 cands.append((wh, lbl))
@@ -5177,8 +5432,12 @@ def prompt_upscale_dialog(infos, args, here, lang="en"):
                 "Target aspect/size fit (%dx%d < input):" % (width, height),
                 "Способ уменьшения / вписывания (fit) в %dx%d:" % (width, height),
             ))
-        print(_tr(lang, "  1) crop center  2) crop top  3) crop bottom", "  1) обрезка центр  2) обрезка верх  3) обрезка низ"))
-        print(_tr(lang, "  4) pad (bars)   5) blur      6) stretch", "  4) поля (pad)     5) размытие     6) растяжение"))
+        print(_tr(lang, "  1) crop center", "  1) обрезка центр (crop center)"))
+        print(_tr(lang, "  2) crop top", "  2) обрезка верх (crop top)"))
+        print(_tr(lang, "  3) crop bottom", "  3) обрезка низ (crop bottom)"))
+        print(_tr(lang, "  4) pad (bars)", "  4) поля (pad)"))
+        print(_tr(lang, "  5) blur", "  5) размытие (blur)"))
+        print(_tr(lang, "  6) stretch", "  6) растяжение (stretch)"))
         allow_outpaint = has_smaller_src and aspect_diff
         if allow_outpaint:
             print(_tr(lang, "  7) outpaint (ProPainter AI)", "  7) outpaint (дорисовка краёв ИИ)"))
@@ -5360,6 +5619,39 @@ def prompt_join_seam_dialog(args, here, lang="en"):
                 pass
             break
         print(_tr(lang, "  Enter 1..5.", "  Введите 1..5."))
+
+    if not eof_hit and getattr(args, "mode", "auto") == "auto":
+        cur_len = getattr(args, "seam_length", "medium") or "medium"
+        print(_tr(lang, "Seam transition length (non-linear scaling):",
+                  "Длительность переходов стыка (нелинейный масштаб):"))
+        print(_tr(lang, "  1) short   - compact fast joins", "  1) short   - короткие быстрые переходы"))
+        print(_tr(lang, "  2) medium  - smart adaptive default", "  2) medium  - сбалансированный авто-расчёт (по умолч.)"))
+        print(_tr(lang, "  3) long    - smooth extended bridges", "  3) long    - плавные удлинённые переходы"))
+        print(_tr(lang, "  4) extra   - slow dramatic morph / fade bridges", "  4) extra   - широкие кинематографичные мосты"))
+        len_map = {"1": "short", "2": "medium", "3": "long", "4": "extra"}
+        while True:
+            try:
+                lraw = input(_tr(
+                    lang,
+                    "Transition length [1..4 or short/medium/long/extra, Enter=%s]: " % cur_len,
+                    "Длительность склейки [1..4 или short/medium/long/extra, Enter=%s]: " % cur_len,
+                )).strip().lower()
+            except EOFError:
+                eof_hit = True
+                break
+            except KeyboardInterrupt:
+                raise SystemExit(_tr(lang, "Aborted by user", "Прервано пользователем"))
+            if lraw == "":
+                args.seam_length = cur_len
+                break
+            if lraw in len_map:
+                args.seam_length = len_map[lraw]
+                break
+            if lraw in ("short", "medium", "long", "extra"):
+                args.seam_length = lraw
+                break
+            print(_tr(lang, "  Enter 1..4 or short / medium / long / extra.",
+                      "  Введите 1..4 или short / medium / long / extra."))
     return not eof_hit
 
 
@@ -5481,6 +5773,40 @@ def prompt_join_audio_dialog(args, lang="en", has_morph=False):
         if mraw in ("auto", "stretch", "ambient"):
             args.morph_audio = mraw
 
+    if not eof_hit and args.audio_mode != "cut":
+        cur_sil = getattr(args, "audio_silence", "off") or "off"
+        print(_tr(
+            lang,
+            "Bridge/pull edge audio silence at seams (without cutting video frames):",
+            "Аудио-подтяжка (сглаживание звуковых пустот на стыках без обрезки видео):",
+        ))
+        print(_tr(lang, "  1) off    - keep original clip edge pauses (default)",
+                  "  1) off    - оставить исходные паузы краёв (по умолч.)"))
+        print(_tr(lang, "  2) bridge - pull active sound across silent edge gaps (zero video trim)",
+                  "  2) bridge - подтянуть звук через тихие края роликов (видео не режется)"))
+        while True:
+            try:
+                sraw = input(_tr(
+                    lang,
+                    "Edge silence bridge [1..2 or off/bridge, Enter=%s]: " % cur_sil,
+                    "Аудио-подтяжка [1..2 или off/bridge, Enter=%s]: " % cur_sil,
+                )).strip().lower()
+            except EOFError:
+                eof_hit = True
+                break
+            except KeyboardInterrupt:
+                raise SystemExit(_tr(lang, "Aborted by user", "Прервано пользователем"))
+            if sraw == "":
+                args.audio_silence = cur_sil
+                break
+            if sraw in ("1", "off", "no", "none"):
+                args.audio_silence = "off"
+                break
+            if sraw in ("2", "bridge", "pull", "trim", "on", "yes"):
+                args.audio_silence = "bridge"
+                break
+            print(_tr(lang, "  Enter 1 (off) or 2 (bridge).", "  Введите 1 (off) или 2 (bridge)."))
+
     replay_a = ["--audio-mode", args.audio_mode]
     if getattr(args, "audio_fade_ms", None) is not None and args.audio_mode in ("crossfade", "dip"):
         replay_a.extend(["--audio-fade-ms", str(args.audio_fade_ms)])
@@ -5488,6 +5814,8 @@ def prompt_join_audio_dialog(args, lang="en", has_morph=False):
         replay_a.extend(["--audio-curve", args.audio_curve])
     if getattr(args, "morph_audio", "auto") != "auto":
         replay_a.extend(["--morph-audio", args.morph_audio])
+    if getattr(args, "audio_silence", "off") != "off":
+        replay_a.extend(["--audio-silence", args.audio_silence])
     print(_tr(lang, "Audio config: %s" % " ".join(replay_a), "Параметры Audio: %s" % " ".join(replay_a)))
     return not eof_hit
 
@@ -5994,8 +6322,26 @@ def plan_seams(seams, args, fps, here):
                                    исходные кадры A и B не вырезаются);
                                    если ComfyUI не настроен - длинное растворение.
     """
+    seam_length = getattr(args, "seam_length", "medium") or "medium"
+    if seam_length not in ("short", "medium", "long", "extra"):
+        seam_length = "medium"
+    # Нелинейные коэффициенты: для одного плана (same_plan) рост сдержан, чтобы не смазать кадр;
+    # для разных сцен (different) рост круче (short < medium < long < extra).
+    _same_morph_caps = {
+        "short": {"small": 3, "medium": 4, "large": 4},
+        "medium": {"small": 3, "medium": 5, "large": 6},
+        "long": {"small": 4, "medium": 7, "large": 9},
+        "extra": {"small": 5, "medium": 9, "large": 12},
+    }[seam_length]
+    _same_zone_scale = {"short": 0.65, "medium": 1.0, "long": 1.38, "extra": 1.80}[seam_length]
+    _diff_morph_scale = {"short": 0.50, "medium": 1.0, "long": 1.67, "extra": 2.67}[seam_length]
+    _diff_vfi_scale = {"short": 0.55, "medium": 1.0, "long": 1.55, "extra": 2.25}[seam_length]
+    _diff_fade_scale = {"short": 0.60, "medium": 1.0, "long": 1.60, "extra": 2.40}[seam_length]
+
     fade = max(1, int(round(args.fade_ms / 1000.0 * fps)))
     long_fade = max(fade + 2, int(round(fade * 1.5)))
+    long_fade_same = max(2, int(round(long_fade * _same_zone_scale))) if seam_length != "medium" else long_fade
+    long_fade_diff = max(2, int(round(long_fade * _diff_fade_scale))) if seam_length != "medium" else long_fade
     backend = getattr(args, "seam_vfi", "none")
     tool = getattr(args, "seam_mode", "auto")
     auto_cut = getattr(args, "auto_cut", "auto")
@@ -6052,10 +6398,10 @@ def plan_seams(seams, args, fps, here):
                                    % (zncc_txt, dluma))
                 else:
                     s["action"] = "soft_fade"
-                    s["zone"] = long_fade
+                    s["zone"] = long_fade_same
                     s["reason"] = ("тот же план (ZNCC* %s), но скачок яркости %.0f - "
                                    "растворение %d кадров"
-                                   % (zncc_txt, dluma, long_fade))
+                                   % (zncc_txt, dluma, long_fade_same))
             else:
                 jump_level = None
                 if ((ssim is not None and ssim < 0.55)
@@ -6103,8 +6449,9 @@ def plan_seams(seams, args, fps, here):
                                         if backend != "none" else None)
                     if (tool in ("auto", "morph") and morph_wf and os.path.exists(morph_wf)
                             and comfy_ready and not no_morph):
-                        cap = {"small": 3, "medium": 5, "large": 6}[jump_level]
-                        mult = max(2, min(morph_mult, cap))
+                        cap = _same_morph_caps[jump_level]
+                        scaled_m = morph_mult if seam_length == "medium" else max(2, int(round(morph_mult * _same_zone_scale)))
+                        mult = max(2, min(scaled_m if morph_mult < cap else cap, cap))
                         zone = mult - 1
                         s["action"] = "morph"
                         s["zone"] = zone
@@ -6115,8 +6462,11 @@ def plan_seams(seams, args, fps, here):
                                        % (info_txt, ssim_txt, zone, mult))
                     elif (tool == "crossfade" and cf_wf and os.path.exists(cf_wf)
                             and comfy_ready and not no_morph):
-                        cap_z = {"small": 4, "medium": 8, "large": 12}[jump_level]
-                        zone = max(2, min(int(getattr(args, "rife_k", 24)), cap_z))
+                        base_cap_z = {"small": 4, "medium": 8, "large": 12}[jump_level]
+                        cap_z = max(2, int(round(base_cap_z * _same_zone_scale))) if seam_length != "medium" else base_cap_z
+                        base_rk = int(getattr(args, "rife_k", 24))
+                        scaled_rk = base_rk if seam_length == "medium" else max(2, int(round(base_rk * _same_zone_scale)))
+                        zone = max(2, min(scaled_rk, cap_z))
                         s["action"] = "vfi_morph"
                         s["zone"] = zone
                         s["workflow"] = cf_wf
@@ -6129,6 +6479,8 @@ def plan_seams(seams, args, fps, here):
                             "medium": max(4, min(fade, 8)),
                             "large": fade,
                         }[jump_level]
+                        if seam_length != "medium":
+                            fade_len = max(2, int(round(fade_len * _same_zone_scale)))
                         s["action"] = "soft_fade"
                         s["zone"] = fade_len
                         s["reason"] = ("тот же план, но скачок (%s, SSIM* %s) - "
@@ -6140,19 +6492,23 @@ def plan_seams(seams, args, fps, here):
             wf = None
             mult = None
             zone = 0
+            eff_diff_mult = morph_mult if seam_length == "medium" else max(3, int(round(morph_mult * _diff_morph_scale)))
+            eff_diff_rk = max(2, int(getattr(args, "rife_k", 24)))
+            if seam_length != "medium":
+                eff_diff_rk = max(3, int(round(eff_diff_rk * _diff_vfi_scale)))
             if tool == "morph":
                 if morph_wf and os.path.exists(morph_wf) and comfy_ready and not no_morph:
-                    wf, mult = morph_wf, morph_mult
+                    wf, mult = morph_wf, eff_diff_mult
                     zone = mult - 1
             elif tool == "crossfade":
                 cf_wf = user_wf or (os.path.join(here, SEAM_WORKFLOWS[("crossfade", backend)])
                                     if backend != "none" else None)
                 if cf_wf and os.path.exists(cf_wf) and comfy_ready and not no_morph:
                     wf = cf_wf
-                    zone = max(2, int(getattr(args, "rife_k", 24)))
+                    zone = eff_diff_rk
             else:                                   # tool == "auto"
                 if morph_wf and os.path.exists(morph_wf) and comfy_ready and not no_morph:
-                    wf, mult = morph_wf, morph_mult
+                    wf, mult = morph_wf, eff_diff_mult
                     zone = mult - 1
             if wf:
                 s["action"] = "morph" if tool != "crossfade" else "vfi_morph"
@@ -6165,9 +6521,9 @@ def plan_seams(seams, args, fps, here):
                                   else "растворение с интерполяцией", zone))
             else:
                 s["action"] = "soft_fade"
-                s["zone"] = long_fade
+                s["zone"] = long_fade_diff
                 s["reason"] = ("разные планы (ZNCC* %s) - %s, поэтому статичное растворение "
-                               "%d кадров" % (zncc_txt, _why_morph_off(), long_fade))
+                               "%d кадров" % (zncc_txt, _why_morph_off(), long_fade_diff))
 
     for s in seams:
         if s.get("action") == "soft_fade" and "fade_ms" not in s:
@@ -7626,6 +7982,7 @@ def _assemble_segments_and_audio(norm, auds, frames, seams, args, fps, width, he
     if not audio_cf:
         global_audio_mode = "cut"
     global_audio_curve = getattr(args, "audio_curve", None)
+    audio_silence_mode = getattr(args, "audio_silence", "off") or "off"
     audio_ov_map = parse_audio_overrides(getattr(args, "audio_override", None))
     for idx_ov, ov_spec in audio_ov_map.items():
         if 0 <= idx_ov < len(seams):
@@ -7641,6 +7998,7 @@ def _assemble_segments_and_audio(norm, auds, frames, seams, args, fps, width, he
         "fade_ms": custom_fade_ms,
         "curve": global_audio_curve or "auto",
         "morph_audio": morph_audio_opt,
+        "audio_silence": audio_silence_mode,
     }
 
     seam_fade_s = [0.0] * len(seams)
@@ -7650,6 +8008,7 @@ def _assemble_segments_and_audio(norm, auds, frames, seams, args, fps, width, he
     seam_eff_ms = [None] * len(seams)
     exact_ov = {}
     comp_ov = {}
+    bridge_ov = {}
     morph_stretch = {}
 
     for i, s in enumerate(seams):
@@ -7660,6 +8019,38 @@ def _assemble_segments_and_audio(norm, auds, frames, seams, args, fps, width, he
             seam_audio_off[i] = True
         seam_eff_mode[i] = eff_mode
         seam_eff_ms[i] = eff_ms
+
+        if audio_silence_mode == "bridge" and not seam_audio_off[i]:
+            dur_z = (s["zone"] / float(fps)) if s["zone"] else 0.0
+            avail_a = spans[i][1] - spans[i][0]
+            avail_b = spans[i + 1][1] - spans[i + 1][0]
+            _, trail_a, _ = detect_audio_edge_silence(auds[i], spans[i][0], orig_spans[i][1])
+            head_b, _, _ = detect_audio_edge_silence(auds[i + 1], orig_spans[i + 1][0], spans[i + 1][1])
+            if trail_a >= 0.06 or head_b >= 0.06:
+                use_curve = eff_curve if eff_curve in AUDIO_CURVES else ("tri" if s.get("class") == "same_plan" else "qsin")
+                des_ov = (eff_ms / 1000.0) if (eff_ms is not None and eff_ms > 0) else None
+                br_path = os.path.join(tmp, "abridge_%02d.wav" % i)
+                res_br, win_a, win_b, ta_sil, tb_sil = build_silence_bridge_audio(
+                    auds[i], orig_spans[i][1], auds[i + 1], orig_spans[i + 1][0],
+                    dur_z, br_path, curve=use_curve,
+                    trail_a=trail_a, head_b=head_b,
+                    avail_a=avail_a, avail_b=avail_b, desired_ov=des_ov,
+                )
+                if res_br:
+                    spans[i][1] -= win_a
+                    spans[i + 1][0] += win_b
+                    bridge_ov[i] = res_br
+                    s["audio"] = "silence_bridge"
+                    s["audio_detail"] = {
+                        "mode": eff_mode,
+                        "ms": int(round(dur_z * 1000)),
+                        "curve": use_curve,
+                        "source": s.get("audio_source", "auto"),
+                        "tail_sil_ms": int(round(trail_a * 1000)),
+                        "head_sil_ms": int(round(head_b * 1000)),
+                        "silence_bridged_ms": int(round((ta_sil + tb_sil) * 1000)),
+                    }
+                    continue
 
         if s["zone"]:
             if seam_audio_off[i]:
@@ -7804,7 +8195,9 @@ def _assemble_segments_and_audio(norm, auds, frames, seams, args, fps, width, he
                 a = os.path.join(tmp, "aseg_%02d.wav" % i)
                 trim_audio(auds[i], a, start, length)
                 asegs.append(a)
-        if i < len(norm) - 1 and i in comp_ov:
+        if i < len(norm) - 1 and i in bridge_ov:
+            asegs.append(bridge_ov[i])
+        elif i < len(norm) - 1 and i in comp_ov:
             asegs.append(comp_ov[i])
         elif i < len(norm) - 1 and i in exact_ov:
             ov, a_end_t, b_start_t, ex_curve = exact_ov[i]
@@ -7969,6 +8362,15 @@ def analyze(args):
     except SystemExit as exc:
         plan_err = str(exc)
     report = {"clips": infos, "seams": seams, "single_clip": len(infos) == 1}
+    risk_rep = None
+    if plan_err is None and seams:
+        analyze_frames = [i.get("frames") or 0 for i in infos] if len(infos) > 1 else None
+        risk_rep = analyze_seam_and_vram_risks(
+            seams, analyze_frames, target_w or 0, target_h or 0, args,
+            comfy_url=getattr(args, "comfy_url", None),
+        )
+        if risk_rep.get("has_risks"):
+            report["risks"] = risk_rep
     rep_path = resolve_report_path(args.report, input_dir=args.input_dir)
     if rep_path:
         ensure_parent_dir(rep_path)
@@ -8026,13 +8428,7 @@ def analyze(args):
         print(_msg("auto plan: %s" % plan_err, "план режима auto: %s" % plan_err))
     elif seams:
         print_plan(seams)
-        analyze_frames = [i.get("frames") or 0 for i in infos] if len(infos) > 1 else None
-        risk_rep = analyze_seam_and_vram_risks(
-            seams, analyze_frames, target_w or 0, target_h or 0, args,
-            comfy_url=getattr(args, "comfy_url", None),
-        )
-        if risk_rep.get("has_risks"):
-            report["risks"] = risk_rep
+        if risk_rep and risk_rep.get("has_risks"):
             print_seam_risks(risk_rep)
     elif len(infos) == 1:
         print(_msg("  no sharp internal jumps detected (clip looks smooth).",
@@ -8175,8 +8571,8 @@ def join(args):
                          "crop_anchor": crop_anchor, "max_stretch": getattr(args, "max_stretch", None),
                          "upscale": upscale_mode, "rcas": str(getattr(args, "rcas", "auto")),
                          "interp": args.interp, "mode": args.mode},
-              "seam_mode": args.seam_mode, "vfi_backend": args.seam_vfi,
-              "clips": [], "seams": []}
+              "seam_mode": args.seam_mode, "seam_length": getattr(args, "seam_length", "medium"),
+              "vfi_backend": args.seam_vfi, "clips": [], "seams": []}
     cache_dir = resolve_cache_dir(args)
     try:
         # --- нормализация (в т.ч. приведение fps)
@@ -9593,6 +9989,9 @@ def main(argv=None):
         p.add_argument("--seam-mode", choices=["auto", "crossfade", "morph"], default="auto",
                        help=T("Seam zone type: auto, crossfade, or morph",
                               "Устройство зоны стыка: auto, crossfade или morph"))
+        p.add_argument("--seam-length", choices=["short", "medium", "long", "extra"], default="medium",
+                       help=T("Non-linear transition duration scale: short, medium (default), long, extra",
+                              "Нелинейный масштаб длительности стыка: short, medium (по умолч.), long, extra"))
         p.add_argument("--seam-multiplier", type=int, default=None,
                        help=T("VFI multiplier M (morph bridge Z = M - 1 frames)",
                               "Множитель интерполятора M (мост Z = M - 1 кадров)"))
@@ -9638,6 +10037,9 @@ def main(argv=None):
         p.add_argument("--morph-audio", choices=["auto", "ambient", "stretch"], default="auto",
                        help=T("Audio bridge style on long morphs (>220ms)",
                               "Озвучка длинных морф-мостов (>220 мс)"))
+        p.add_argument("--audio-silence", choices=list(AUDIO_SILENCE_MODES), default="off",
+                       help=T("Bridge/pull edge audio silence across seams without cutting video: off (default) or bridge",
+                              "Аудио-подтяжка (сглаживание тихих краёв на стыках без обрезки видео): off или bridge"))
 
     def add_upscale_args(p, default_upscale="cpu"):
         p.add_argument("--width", type=int, default=None,

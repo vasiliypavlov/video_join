@@ -3571,11 +3571,11 @@ def test_join_audio_dialog_curves_compensation_and_manual_per_seam(tmp_path):
     _make_clip(c2, "blue", frames=24, fps=24)
     _make_clip(c3, "green", frames=24, fps=24)
 
-    # 1. join --dialog -> Format Enter/Enter, Seam Enter(auto), Audio 2(crossfade) -> 220ms -> 4(exp)
+    # 1. join --dialog -> Format Enter/Enter, Seam 1(auto)->Enter(medium), Audio 2(crossfade)->220ms->4(exp)->Enter(off)
     out_dlg = str(tmp_path / "dlg_audio.mp4")
     r_dlg = _run_cli(
         ["join", "--input", c1, c2, "--out", out_dlg, "--dialog", "--lang", "en", "--log"],
-        stdin_text="\n\n1\n2\n220\n4\n",
+        stdin_text="\n\n1\n\n2\n220\n4\n\n",
     )
     assert r_dlg.returncode == 0, r_dlg.stderr + r_dlg.stdout
     assert "=== Join: Audio settings ===" in r_dlg.stdout
@@ -3840,3 +3840,183 @@ def test_vram_oom_recovery_scaled_seam_and_risk_analysis(tmp_path):
     assert os.path.exists(out_r)
     assert m_free.call_count >= 1
     assert len(seen_chunks) >= 3  # 1st failed (12 frames -> chunk halved to 6), then 2 chunks succeeded
+def test_smart_black_trim_preserves_dark_fade_and_trims_empty_padding(tmp_path):
+    """Smarter black_trim_range keeps dark scenes/fades with bright highlights while trimming empty black tails."""
+    # Build clip with: 8 bright blue frames + 6 dark fade frames with glowing yellow core + 8 pure black frames
+    seg_bright = str(tmp_path / "s_bright.mp4")
+    seg_fade = str(tmp_path / "s_fade.mp4")
+    seg_black = str(tmp_path / "s_black.mp4")
+    combo = str(tmp_path / "fade_plus_black.mp4")
+
+    jc.run([
+        "ffmpeg", "-y", "-v", "error", "-f", "lavfi",
+        "-i", "color=c=blue:s=160x284:r=24", "-vframes", "8",
+        "-c:v", "libx264", "-crf", "16", "-pix_fmt", "yuv420p", seg_bright,
+    ])
+    # Dark purple/black box (mean < 12) WITH a bright glowing dot in the center (p99/max >> 24)
+    jc.run([
+        "ffmpeg", "-y", "-v", "error", "-f", "lavfi",
+        "-i", "color=c=#020204:s=160x284:r=24",
+        "-vf", "drawbox=x=70:y=130:w=20:h=20:color=#e0a020:t=fill",
+        "-vframes", "6", "-c:v", "libx264", "-crf", "16", "-pix_fmt", "yuv420p", seg_fade,
+    ])
+    jc.run([
+        "ffmpeg", "-y", "-v", "error", "-f", "lavfi",
+        "-i", "color=c=black:s=160x284:r=24", "-vframes", "8",
+        "-c:v", "libx264", "-crf", "16", "-pix_fmt", "yuv420p", seg_black,
+    ])
+    jc.run([
+        "ffmpeg", "-y", "-v", "error",
+        "-i", seg_bright, "-i", seg_fade, "-i", seg_black,
+        "-filter_complex", "[0:v][1:v][2:v]concat=n=3:v=1:a=0[v]", "-map", "[v]",
+        "-c:v", "libx264", "-crf", "16", "-pix_fmt", "yuv420p", combo,
+    ])
+    nf = jc.count_frames(combo)
+    assert nf == 22
+    s0, e0 = jc.black_trim_range(combo, 160, 284, thresh=18.0, frames=nf)
+    # 8 bright + 6 dark-with-glow preserved (14 frames total); ONLY the 8 empty black frames trimmed!
+    assert (s0, e0) == (0, 14), f"Expected (0, 14) keeping fade glow, got {(s0, e0)}"
+
+
+def test_nonlinear_seam_length_scaling_and_dialog(tmp_path):
+    """--seam-length short/medium/long/extra scales transitions non-linearly without breaking duplicate/steady hard_cut."""
+    here = REPO
+
+    def _plan_with(length_mode):
+        import types
+        a = types.SimpleNamespace(
+            fade_ms=400, seam_vfi="film", seam_mode="auto", auto_cut="auto",
+            user_workflow=None, seam_multiplier=12, comfy_input=None,
+            comfy_url="http://127.0.0.1:8188", _vfi_block_reason=None,
+            no_auto_morph=False, seam_preset=None, seam_override=None,
+            seam_length=length_mode, rife_k=24,
+        )
+        seams = [
+            {"class": "duplicate", "psnr_db": 45.0},
+            {"class": "same_plan", "zncc": 0.99, "ssim": 0.96, "dluma": 1.0, "jump_ratio": 1.1, "ssim_drop": 0.01},
+            {"class": "same_plan", "zncc": 0.90, "ssim": 0.60, "dluma": 2.0, "jump_ratio": 10.0, "ssim_drop": 0.36},
+            {"class": "different", "zncc": 0.25, "ssim": 0.20, "dluma": 20.0},
+        ]
+        return jc.plan_seams(seams, a, 24.0, here)
+
+    res = {k: _plan_with(k) for k in ("short", "medium", "long", "extra")}
+    for k, pl in res.items():
+        assert pl[0]["zone"] == 0 and pl[0]["action"] == "drop_duplicate"
+        assert pl[1]["zone"] == 0 and pl[1]["action"] == "hard_cut"
+
+    # same_plan jump grows conservatively: short=3, medium=5, long=8, extra=11
+    same_z = [res[k][2]["zone"] for k in ("short", "medium", "long", "extra")]
+    assert same_z == [3, 5, 8, 11], f"Unexpected same_plan zones: {same_z}"
+    # different scene morph grows steeper non-linearly: short=5 (M=6), medium=11 (M=12), long=19 (M=20), extra=31 (M=32)
+    diff_z = [res[k][3]["zone"] for k in ("short", "medium", "long", "extra")]
+    assert diff_z == [5, 11, 19, 31], f"Unexpected different zones: {diff_z}"
+
+    # Verify CLI join --dialog picks extra (4) cleanly and saves seam_length="extra"
+    c1 = str(tmp_path / "c1.mp4")
+    c2 = str(tmp_path / "c2.mp4")
+    _make_clip(c1, "red", frames=48, fps=24)
+    _make_clip(c2, "blue", frames=48, fps=24)
+    out = str(tmp_path / "out_extra.mp4")
+    r = _run_cli(
+        ["join", "--input", c1, c2, "--out", out, "--dialog", "--lang", "en", "--log"],
+        stdin_text="\n\n1\n4\n1\n1\n",
+    )
+    assert r.returncode == 0, r.stderr + r.stdout
+    rep = json.load(open(str(tmp_path / "out_extra.report.json"), encoding="utf-8"))
+    assert rep["seam_length"] == "extra"
+    assert rep["seams"][0]["zone"] >= 14  # > medium (8 for same_plan / 15 for different)
+
+
+def test_audio_silence_bridge_without_cutting_video(tmp_path):
+    """--audio-silence bridge pulls active audio over trailing/leading pauses with zero video frame cuts and zero A/V drift."""
+    import wave, struct, math
+    c1 = str(tmp_path / "a1.mp4")
+    c2 = str(tmp_path / "a2.mp4")
+    # c1: 48 frames (2.0s) red video; sound in [0.0..1.35s], silence in [1.36..2.0s] (0.64s trailing silence)
+    jc.run([
+        "ffmpeg", "-y", "-v", "error",
+        "-f", "lavfi", "-i", "color=c=red:s=160x284:r=24:d=2.0",
+        "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=2.0",
+        "-af", "afade=t=out:st=1.35:d=0.01",
+        "-c:v", "libx264", "-crf", "16", "-pix_fmt", "yuv420p",
+        "-c:a", "aac", "-b:a", "192k", "-shortest", c1,
+    ])
+    # c2: 48 frames (2.0s) blue video; silence in [0.0..0.45s], sound in [0.46..2.0s] (0.45s leading silence)
+    jc.run([
+        "ffmpeg", "-y", "-v", "error",
+        "-f", "lavfi", "-i", "color=c=blue:s=160x284:r=24:d=2.0",
+        "-f", "lavfi", "-i", "sine=frequency=660:sample_rate=48000:duration=2.0",
+        "-af", "afade=t=in:st=0.45:d=0.01",
+        "-c:v", "libx264", "-crf", "16", "-pix_fmt", "yuv420p",
+        "-c:a", "aac", "-b:a", "192k", "-shortest", c2,
+    ])
+
+    out_off = str(tmp_path / "sil_off.mp4")
+    out_br = str(tmp_path / "sil_bridge.mp4")
+    r_off = _run_cli([
+        "join", "--input", c1, c2, "--out", out_off,
+        "--mode", "cut", "--audio-silence", "off", "--auto", "--log", "--lang", "en",
+    ])
+    r_br = _run_cli([
+        "join", "--input", c1, c2, "--out", out_br,
+        "--mode", "cut", "--audio-silence", "bridge", "--auto", "--log", "--lang", "en",
+    ])
+    assert r_off.returncode == 0, r_off.stderr + r_off.stdout
+    assert r_br.returncode == 0, r_br.stderr + r_br.stdout
+
+    rep_off = json.load(open(str(tmp_path / "sil_off.report.json"), encoding="utf-8"))
+    rep_br = json.load(open(str(tmp_path / "sil_bridge.report.json"), encoding="utf-8"))
+    # Exact video preservation: both outputs keep all 96 frames!
+    assert rep_off["output"]["frames"] == 96
+    assert rep_br["output"]["frames"] == 96
+    assert abs(jc.ffprobe(out_br)["duration"] - 4.0) < 0.04
+    assert rep_br["audio"]["audio_silence"] == "bridge"
+    assert rep_br["seams"][0]["audio"] == "silence_bridge"
+    assert rep_br["seams"][0]["audio_detail"]["silence_bridged_ms"] >= 500
+
+    # Measure RMS in [1.75s .. 2.25s] around seam (t=2.0s): [off] is silent (~0), [bridge] is active (> 0.05)!
+    def _seam_rms(mp4):
+        w = str(tmp_path / (os.path.basename(mp4) + ".wav"))
+        jc.run(["ffmpeg", "-y", "-v", "error", "-i", mp4, "-vn",
+                "-af", "aresample=48000,aformat=channel_layouts=stereo", "-c:a", "pcm_s16le", w])
+        with wave.open(w, "rb") as wf:
+            sr, ch = wf.getframerate(), wf.getnchannels()
+            wf.setpos(int(1.75 * sr))
+            raw = wf.readframes(int(0.50 * sr))
+        vals = struct.unpack("<%dh" % (len(raw) // 2), raw)
+        return math.sqrt(sum(v * v for v in vals) / max(1, len(vals))) / 32768.0
+
+    rms_off = _seam_rms(out_off)
+    rms_br = _seam_rms(out_br)
+    assert rms_off < 0.01, f"off mode should have silence gap at 1.75..2.25s, got {rms_off}"
+    assert rms_br > 0.035 and rms_br > rms_off * 4.0, f"bridge mode should fill silence gap cleanly, got {rms_br} vs off={rms_off}"
+
+
+def test_upscale_nearest_standard_resolution_and_vertical_fit_menu(tmp_path, capsys):
+    """Upscale defaults to nearest standard WxH (720x1310 -> 1080x1920) and fit menu prints 1 choice per line."""
+    assert jc._default_upscale_size(720, 1310) == (1080, 1920)
+    assert jc._default_upscale_size(1280, 720) == (1920, 1080)
+    assert jc._default_upscale_size(1080, 1920) == (1440, 2560)
+    assert jc._default_upscale_size(720, 720) == (1080, 1080)
+
+    c_720 = str(tmp_path / "v720x1310.mp4")
+    _make_clip(c_720, "green", frames=6, w=240, h=436, fps=24)
+    infos = [{"name": "v720.mp4", "width": 720, "height": 1310, "fps": 24.0, "frames": 6}]
+    import types
+    args = types.SimpleNamespace(
+        width=None, height=None, _width_explicit=False, _height_explicit=False,
+        upscale="seedvr2", _upscale_explicit=False, fit="pad", _fit_explicit=False,
+        crop_anchor="center", _crop_anchor_explicit=False,
+    )
+    ans = iter(["", "2", "1"])  # Enter -> 1080x1920, 2 -> cpu_cas, 1 -> crop center
+    from unittest import mock
+    with mock.patch("builtins.input", side_effect=lambda *_: next(ans)):
+        w, h = jc.prompt_upscale_dialog(infos, args, REPO, lang="en")
+    out = capsys.readouterr().out
+    assert (w, h) == (1080, 1920)
+    assert "1) 1080x1920" in out
+    assert "2) 1080x1964" in out
+    # Fit menu strictly 1 item per line (no horizontal grid):
+    fit_lines = [ln.strip() for ln in out.splitlines() if any(ln.strip().startswith(f"{k}) ") for k in range(1, 8))]
+    for prefix in ("1) crop center", "2) crop top", "3) crop bottom", "4) pad (bars)", "5) blur", "6) stretch"):
+        assert any(ln == prefix for ln in fit_lines), f"Expected standalone line '{prefix}' in {fit_lines}"
