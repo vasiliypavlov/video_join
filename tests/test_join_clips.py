@@ -1219,10 +1219,11 @@ def test_resolution_and_fps_selection_dialog(tmp_path):
         interactive=False, overwrite=False,
         _fps_pick_explicit=False, _fit_explicit=False, _interp_explicit=False,
     )
-    answers_fps = iter(["1"])
+    answers_fps = iter(["1", "2"])
     with mock.patch("builtins.input", side_effect=lambda _="": next(answers_fps)):
         w, h, fps_val = jc.prompt_target_format(infos_mix, a_fps_only, jc.os.path.dirname(jc.__file__), lang="en")
     assert (w, h, fps_val) == (1920, 1080, 24.0)
+    assert getattr(a_fps_only, "fps_down", None) == "blend"
 def test_interp_film_and_content_cache(tmp_path):
     """Supports --interp film via film_fps_api.json and caches VFI seams + FPS upscaling across partial clip rebuilds."""
     import glob, socket, time, unittest.mock as mock, urllib.request
@@ -4190,3 +4191,82 @@ def test_audio_silence_bridge_catches_short_30ms_aac_edge_in_auto_and_morph(tmp_
     mbins = [math.sqrt(sum(v * v for v in vals[i * step:(i + 1) * step]) / max(1, 32768.0 * 32768.0 * step))
              for i in range(max(1, len(vals) // step))]
     assert min(mbins) > 0.08, f"Unexpected dip in morph+bridge seam: min={min(mbins)} bins={mbins}"
+
+
+def test_clip_overview_and_fps_downsample_optical_blend(tmp_path):
+    """Dialogs print numbered clip overview and offer optical/blend/drop FPS downsampling."""
+    from contextlib import redirect_stdout
+    import unittest.mock as mock
+
+    # 1. Numbered clip overview + mixed-FPS target (48fps between 24fps and 60fps) asks both upsampling and downsampling
+    infos = [
+        {"name": "clip_60.mp4", "width": 160, "height": 284, "fps": 60.0, "frames": 60, "duration": 1.0},
+        {"name": "clip_24.mp4", "width": 160, "height": 284, "fps": 24.0, "frames": 24, "duration": 1.0},
+    ]
+    a1 = argparse.Namespace(
+        width=None, height=None, fps=None, fps_pick="first",
+        fit="pad", crop_anchor="center", outpaint_workflow=None,
+        upscale="cpu", upscale_workflow=None,
+        interp="dup", fps_workflow=None, fps_down="drop",
+        mode="auto", interactive=False, overwrite=False,
+        _fps_pick_explicit=False, _fit_explicit=False,
+        _crop_anchor_explicit=False, _interp_explicit=False,
+        _upscale_explicit=False, _fps_down_explicit=False, _fps_explicit=False,
+    )
+    buf = io.StringIO()
+    ans = iter(["48", "2", "1"])  # Target 48 fps, upsampling 2=minterpolate, downsampling 1=optical
+    with redirect_stdout(buf), mock.patch("builtins.input", side_effect=lambda _="": next(ans)):
+        w, h, fps_val = jc.prompt_target_format(infos, a1, REPO, lang="en")
+    out_txt = buf.getvalue()
+    assert (w, h, fps_val) == (160, 284, 48.0)
+    assert "Input clips (2):" in out_txt
+    assert "1) clip_60.mp4  (160x284, 60.0fps, 1.0s)" in out_txt
+    assert "2) clip_24.mp4  (160x284, 24.0fps, 1.0s)" in out_txt
+    assert "1) optical" in out_txt and "2) blend" in out_txt and "3) drop" in out_txt
+    assert a1.interp == "minterpolate"
+    assert a1.fps_down == "optical"
+    assert "--fps-down optical" in out_txt
+
+    # 2. prompt_fps_dialog prints overview and selects blend when target FPS < max clip FPS
+    a2 = argparse.Namespace(
+        fps=None, interp="rife", fps_workflow=None, fps_down="drop",
+        _fps_explicit=False, _interp_explicit=False, _fps_down_explicit=False,
+    )
+    buf2 = io.StringIO()
+    ans2 = iter(["24", "2"])  # 24 fps (< 60fps), downsampling 2=blend
+    with redirect_stdout(buf2), mock.patch("builtins.input", side_effect=lambda _="": next(ans2)):
+        f2 = jc.prompt_fps_dialog(infos, a2, REPO, lang="ru")
+    out2 = buf2.getvalue()
+    assert f2 == 24.0
+    assert "Входные ролики (2):" in out2
+    assert a2.fps_down == "blend"
+
+    # 3. End-to-end join with --fps-down blend and --fps-down optical on 60fps + 24fps -> 48fps
+    c60 = str(tmp_path / "c60.mp4")
+    c24 = str(tmp_path / "c24.mp4")
+    _make_clip(c60, "red", frames=30, w=160, h=284, fps=60)
+    _make_clip(c24, "blue", frames=12, w=160, h=284, fps=24)
+
+    out_blend = str(tmp_path / "joined_blend.mp4")
+    r_bld = _run_cli([
+        "join", "--input", c60, c24, "--out", out_blend,
+        "--fps", "48", "--interp", "dup", "--fps-down", "blend",
+        "--mode", "cut", "--auto", "--log", "--lang", "en",
+    ])
+    assert r_bld.returncode == 0, r_bld.stderr + r_bld.stdout
+    rep_bld = json.load(open(str(tmp_path / "joined_blend.report.json"), encoding="utf-8"))
+    assert rep_bld["target"]["fps_down"] == "blend"
+    assert rep_bld["clips"][0]["fps_conv"]["method"] == "blend"
+    assert round(jc.ffprobe(out_blend)["fps"], 1) == 48.0
+
+    # 4. End-to-end fps command with --fps-down optical on single 60fps clip -> 30fps
+    out_opt = str(tmp_path / "fps_opt.mp4")
+    r_opt = _run_cli([
+        "fps", "--input", c60, "--out", out_opt,
+        "--fps", "30", "--fps-down", "optical", "--auto", "--log", "--lang", "en",
+    ])
+    assert r_opt.returncode == 0, r_opt.stderr + r_opt.stdout
+    rep_opt = json.load(open(str(tmp_path / "fps_opt.report.json"), encoding="utf-8"))
+    assert rep_opt["target"]["fps_down"] == "optical"
+    assert rep_opt["target"]["method"] == "optical"
+    assert round(jc.ffprobe(out_opt)["fps"], 1) == 30.0

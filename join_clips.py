@@ -958,8 +958,8 @@ def normalize_clip(src, dst, width, height, fps, fit="pad", crf=16, frames=None,
     """Единый формат: размер, SAR 1:1, fps, yuv420p, без звука.
 
     frames      - точное число кадров на выходе (кадро-точная сборка);
-    interp      - "dup" (дублирование кадров) или "minterpolate" (интерполяция по
-                  векторам движения; применяется только при повышении fps);
+    interp      - "dup" / "drop", "minterpolate" (повышение FPS по векторам),
+                  "optical" (понижение FPS minterpolate bidir) или "blend" (framerate);
     src_fps     - исходная частота кадров;
     src_range   - диапазон исходных кадров [start, end), например после обрезки
                   чёрного padding'а;
@@ -970,7 +970,11 @@ def normalize_clip(src, dst, width, height, fps, fit="pad", crf=16, frames=None,
                      % (src_range[0], src_range[1] - 1))
     parts.append(_fit_vf_expr(width, height, fit=fit, crop_anchor=crop_anchor))
     vf = ",".join(parts)
-    if interp == "minterpolate" and src_fps and src_fps < fps - 0.01:
+    if interp == "optical" and (not src_fps or src_fps > fps + 0.01):
+        vf += ",minterpolate=fps=%s:mi_mode=mci:mc_mode=aobmc:me_mode=bidir:vsbmc=1" % fps
+    elif interp == "blend" and (not src_fps or src_fps > fps + 0.01):
+        vf += ",framerate=fps=%s:interp_start=15:interp_end=240:scene=8.2" % fps
+    elif interp == "minterpolate" and src_fps and src_fps < fps - 0.01:
         vf += ",minterpolate=fps=%s:mi_mode=mci:mc_mode=aobmc:vsbmc=1" % fps
     else:
         vf += ",fps=%s" % fps
@@ -4245,6 +4249,80 @@ def _prompt_fit_menu(src_w, src_h, width, height, args, here, lang="en", def_key
         ))
 
 
+def _maybe_print_clip_overview(infos, args, lang="en"):
+    """Выводит пронумерованный список входных роликов и их параметров перед началом диалога."""
+    if not infos or len(infos) < 2 or getattr(args, "_clip_overview_printed", False):
+        return
+    args._clip_overview_printed = True
+    idx_w = max(2, len(str(len(infos))))
+    print("")
+    print(_tr(
+        lang,
+        "Input clips (%d):" % len(infos),
+        "Входные ролики (%d):" % len(infos),
+    ))
+    for idx, inf in enumerate(infos, 1):
+        name = inf.get("name") or os.path.basename(inf.get("path") or "") or ("clip_%d" % idx)
+        rw = int(inf.get("width") or 0)
+        rh = int(inf.get("height") or 0)
+        rfps = float(inf.get("fps") or 0.0)
+        rdur = float(inf.get("duration") or 0.0)
+        if rdur <= 0 and rfps > 0 and inf.get("frames"):
+            rdur = float(inf["frames"]) / rfps
+        print("  %*d) %s  (%dx%d, %.1ffps, %.1fs)" % (idx_w, idx, name, rw, rh, rfps, rdur))
+
+
+def _prompt_fps_down_menu(max_fps, fps, args, lang="en"):
+    """Интерактивный выбор метода понижения FPS (optical / blend / drop)."""
+    def_dn = getattr(args, "fps_down", "drop") or "drop"
+    if def_dn not in ("optical", "blend", "drop"):
+        def_dn = "drop"
+    print(_tr(
+        lang,
+        "Target %s fps is lower than %s fps -> choose FPS downsampling method:"
+        % (_format_fps_token(fps), _format_fps_token(max_fps)),
+        "Целевой %s fps ниже %s fps -> выберите способ понижения FPS:"
+        % (_format_fps_token(fps), _format_fps_token(max_fps)),
+    ))
+    print(_tr(
+        lang,
+        "  1) optical - motion-compensated optical flow (minterpolate bidir, slow)",
+        "  1) optical - оптический по векторам движения (minterpolate bidir, медленно)",
+    ))
+    print(_tr(
+        lang,
+        "  2) blend   - blended frame-rate downsampling (framerate interp, smooth & fast)",
+        "  2) blend   - смешанный (плавное смешение кадров framerate, быстрее)",
+    ))
+    print(_tr(
+        lang,
+        "  3) drop    - fast frame drop (no blending, default)",
+        "  3) drop    - быстрый сброс лишних кадров (без смешивания, по умолч.)",
+    ))
+    while True:
+        try:
+            draw = input(_tr(lang, "FPS downsampling [1..3, Enter=%s]: " % def_dn,
+                             "Понижение FPS [1..3, Enter=%s]: " % def_dn)).strip().lower()
+        except EOFError:
+            return True
+        except KeyboardInterrupt:
+            raise SystemExit(_tr(lang, "Aborted by user", "Прервано пользователем"))
+        if draw == "":
+            args.fps_down = def_dn
+            return False
+        if draw in ("1", "optical", "minterpolate"):
+            args.fps_down = "optical"
+            return False
+        if draw in ("2", "blend", "framerate"):
+            args.fps_down = "blend"
+            return False
+        if draw in ("3", "drop", "dup"):
+            args.fps_down = "drop"
+            return False
+        print(_tr(lang, "  Enter 1 (optical), 2 (blend), or 3 (drop).",
+                  "  Введите 1 (optical), 2 (blend) или 3 (drop)."))
+
+
 def _prompt_fps_interp_menu(src_fps, fps, args, here, lang="en"):
     """Интерактивный выбор метода интерполяции FPS (dup / minterpolate / rife / film)."""
     print(_tr(
@@ -4452,6 +4530,8 @@ def prompt_single_clip_dialog(info, args, here, lang="en"):
             ))
         if not eof_hit and fps > src_fps + 0.01 and not getattr(args, "_interp_explicit", False):
             eof_hit = _prompt_fps_interp_menu(src_fps, fps, args, here, lang=lang)
+        elif not eof_hit and fps < src_fps - 0.01 and not getattr(args, "_fps_down_explicit", False):
+            eof_hit = _prompt_fps_down_menu(src_fps, fps, args, lang=lang)
 
     # 3. size: <src_w>x<src_h>
     if not eof_hit:
@@ -4588,6 +4668,8 @@ def prompt_single_clip_dialog(info, args, here, lang="en"):
             replay.extend(["--fps", _format_fps_token(fps)])
             if fps > src_fps + 0.01:
                 replay.extend(["--interp", args.interp])
+            elif fps < src_fps - 0.01 and getattr(args, "fps_down", "drop") != "drop":
+                replay.extend(["--fps-down", args.fps_down])
         if replay:
             print(_tr(
                 lang,
@@ -4674,8 +4756,16 @@ def prompt_target_format(infos, args, here, lang="en", force_dialog=False, force
         and def_fps > min(ordered_fps) + 0.01
         and not getattr(args, "_interp_explicit", False)
     )
-    if not (need_res_prompt or need_fps_prompt or need_explicit_fit or need_explicit_up or need_explicit_interp):
+    need_explicit_down = (
+        (force_dialog or len(ordered_fps) > 1 or getattr(args, "_fps_explicit", False))
+        and ordered_fps
+        and def_fps < max(ordered_fps) - 0.01
+        and not getattr(args, "_fps_down_explicit", False)
+    )
+    if not (need_res_prompt or need_fps_prompt or need_explicit_fit or need_explicit_up or need_explicit_interp or need_explicit_down):
         return def_w, def_h, def_fps
+
+    _maybe_print_clip_overview(infos, args, lang=lang)
 
     width, height, fps = def_w, def_h, def_fps
     eof_hit = False
@@ -5196,6 +5286,12 @@ def prompt_target_format(infos, args, here, lang="en", force_dialog=False, force
             print(_tr(lang, "  Enter 1 (dup), 2 (minterpolate), 3 (rife), or 4 (film).",
                       "  Введите 1 (dup), 2 (minterpolate), 3 (rife) или 4 (film)."))
 
+    max_f_for_down = max(ordered_fps) if ordered_fps else def_fps
+    if (need_fps_prompt or need_explicit_down) and not eof_hit and not getattr(args, "_fps_down_explicit", False) and fps < max_f_for_down - 0.01:
+        eof_hit = _prompt_fps_down_menu(max_f_for_down, fps, args, lang=lang)
+        if not eof_hit:
+            prompted_any = True
+
     if prompted_any and not eof_hit:
         replay = []
         if need_res_prompt or aspect_differs or downscale_any:
@@ -5206,10 +5302,12 @@ def prompt_target_format(infos, args, here, lang="en", force_dialog=False, force
                     replay.extend(["--crop-anchor", getattr(args, "crop_anchor", "center")])
             if getattr(args, "upscale", "cpu") != "cpu":
                 replay.extend(["--upscale", args.upscale])
-        if need_fps_prompt:
+        if need_fps_prompt or need_explicit_down or need_explicit_interp:
             replay.extend(["--fps", _format_fps_token(fps)])
-            if fps > min(ordered_fps) + 0.01:
+            if ordered_fps and fps > min(ordered_fps) + 0.01:
                 replay.extend(["--interp", args.interp])
+            if ordered_fps and fps < max(ordered_fps) - 0.01:
+                replay.extend(["--fps-down", getattr(args, "fps_down", "drop") or "drop"])
         if replay:
             print(_tr(
                 lang,
@@ -5339,6 +5437,7 @@ def prompt_upscale_dialog(infos, args, here, lang="en"):
         args.height = height
         return width, height
 
+    _maybe_print_clip_overview(infos, args, lang=lang)
     print("")
     if len(infos) == 1:
         print(_tr(
@@ -5492,16 +5591,19 @@ def prompt_fps_dialog(infos, args, here, lang="en"):
     """Удобный диалог настройки режима fps (целевой FPS и метод интерполяции)."""
     src_fps = float(infos[0].get("fps") or 24.0)
     min_src_fps = min(float(i.get("fps") or src_fps) for i in infos)
+    max_src_fps = max(float(i.get("fps") or src_fps) for i in infos)
     def_fps = float(args.fps) if getattr(args, "fps", None) else (48.0 if abs(min_src_fps - 24.0) < 1.0 else max(30.0, round(min_src_fps * 2.0, 2)))
     def_tok = _format_fps_token(def_fps)
     fps = float(args.fps) if getattr(args, "fps", None) else def_fps
 
     need_fps_val = not getattr(args, "_fps_explicit", False)
     need_fps_interp = (fps > min_src_fps + 0.01) and not getattr(args, "_interp_explicit", False)
-    if not need_fps_val and not need_fps_interp:
+    need_fps_down = (fps < max_src_fps - 0.01) and not getattr(args, "_fps_down_explicit", False)
+    if not need_fps_val and not need_fps_interp and not need_fps_down:
         args.fps = fps
         return fps
 
+    _maybe_print_clip_overview(infos, args, lang=lang)
     print("")
     if len(infos) == 1:
         print(_tr(
@@ -5573,6 +5675,9 @@ def prompt_fps_dialog(infos, args, here, lang="en"):
             if iraw in ("4", "dup"):
                 args.interp = "dup"; break
             print(_tr(lang, "  Enter 1..4.", "  Введите 1..4."))
+
+    if not eof_hit and fps < max_src_fps - 0.01 and not getattr(args, "_fps_down_explicit", False):
+        eof_hit = _prompt_fps_down_menu(max_src_fps, fps, args, lang=lang)
 
     args.fps = fps
     return fps
@@ -8573,6 +8678,8 @@ def join(args):
             and not is_manual_req
         )
     )
+    if is_dialog:
+        _maybe_print_clip_overview(infos, args, lang=lang)
     if is_dialog and not getattr(args, "out", None) and not getattr(args, "out_dir", None):
         chosen_o, _ = _prompt_output_path_or_dir(None, lang=lang, is_dir=False)
         if chosen_o:
@@ -8633,24 +8740,30 @@ def join(args):
             "warning: clip resolutions differ (%s) -> scaling to %dx%d%s%s",
             "внимание: разрешения роликов различаются (%s) -> берётся %dx%d, остальные масштабируются%s%s",
         ) % (", ".join("%dx%d" % s for s in sizes), width, height, fit_desc, up_tag))
+    down_mode = getattr(args, "fps_down", "drop") or "drop"
     src_fps_list = [i.get("fps") or 0.0 for i in infos]
+    any_fps_up = any(0 < f < fps - 0.01 for f in src_fps_list)
+    any_fps_down = any(f > fps + 0.01 for f in src_fps_list)
     if len(set(round(f, 3) for f in src_fps_list if f > 0)) > 1:
         print(_msg(
             "warning: clip FPS values differ (%s) -> target %.3f fps",
             "внимание: fps роликов различаются (%s) -> целевой %.3f fps",
         ) % (", ".join("%.3f" % f for f in src_fps_list), fps))
-        if args.interp == "dup":
-            print(_msg(
-                "  lower-FPS clips will duplicate frames (stutter).",
-                "  ролики с меньшим fps будут с дублированием кадров (картинка \"залипает\").",
-            ))
-            print(_msg(
-                "  options: --interp rife | --interp minterpolate | --fps-pick lowest | --fps 30",
-                "  как исправить: --interp rife (ComfyUI), --interp minterpolate (CPU), "
-                "--fps-pick lowest, --fps 30",
-            ))
-        else:
-            print(_msg("  FPS interpolation method: %s", "  способ приведения fps: %s") % args.interp)
+        if any_fps_up:
+            if args.interp == "dup":
+                print(_msg(
+                    "  lower-FPS clips will duplicate frames (stutter).",
+                    "  ролики с меньшим fps будут с дублированием кадров (картинка \"залипает\").",
+                ))
+                print(_msg(
+                    "  options: --interp rife | --interp minterpolate | --fps-pick lowest | --fps 30",
+                    "  как исправить: --interp rife (ComfyUI), --interp minterpolate (CPU), "
+                    "--fps-pick lowest, --fps 30",
+                ))
+            else:
+                print(_msg("  FPS upsampling method: %s", "  способ повышения fps: %s") % args.interp)
+        if any_fps_down:
+            print(_msg("  FPS downsampling method: %s", "  способ понижения fps: %s") % down_mode)
         for info in infos:
             src_fps = info.get("fps") or 0.0
             if src_fps > 0 and src_fps < fps - 0.01:
@@ -8665,7 +8778,7 @@ def join(args):
     report = {"target": {"width": width, "height": height, "fps": fps, "fit": args.fit,
                          "crop_anchor": crop_anchor, "max_stretch": getattr(args, "max_stretch", None),
                          "upscale": upscale_mode, "rcas": str(getattr(args, "rcas", "auto")),
-                         "interp": args.interp, "mode": args.mode},
+                         "interp": args.interp, "fps_down": down_mode, "mode": args.mode},
               "seam_mode": args.seam_mode, "seam_length": getattr(args, "seam_length", "medium"),
               "vfi_backend": args.seam_vfi, "clips": [], "seams": []}
     cache_dir = resolve_cache_dir(args)
@@ -8720,8 +8833,16 @@ def join(args):
 
             if (needs_clip_upscale or needs_outpaint) and src_fps > fps + 0.01:
                 pre_fps_clip = os.path.join(tmp, "prefps_%02d.mp4" % i)
-                normalize_clip(src_for_norm, pre_fps_clip, eff_src_w, eff_src_h, fps, "pad",
-                               frames=expected, interp="dup", src_fps=src_fps,
+                pre_down_filter = down_mode if down_mode in ("optical", "blend") else "dup"
+                pre_src = src_for_norm
+                if pre_down_filter == "optical":
+                    if eff_src_range:
+                        pre_src = os.path.join(tmp, "premitrim_%02d.mp4" % i)
+                        trim_video(src_for_norm, pre_src, eff_src_range[0], eff_src_range[1] - eff_src_range[0], src_fps)
+                        eff_src_range = None
+                    pre_src = pad_tail(pre_src, os.path.join(tmp, "premipad_%02d.mp4" % i), src_fps)
+                normalize_clip(pre_src, pre_fps_clip, eff_src_w, eff_src_h, fps, "pad",
+                               frames=expected, interp=pre_down_filter, src_fps=src_fps,
                                src_range=eff_src_range, crop_anchor="center")
                 if expected:
                     pre_fps_clip = ensure_frames(pre_fps_clip, expected, fps)
@@ -8841,7 +8962,7 @@ def join(args):
                     eff_src_w, eff_src_h = width, height
             interp_filter = "dup"
             if single_smooth_ready:
-                method = "drop" if (src_fps > fps + 0.01 or fps_dropped_pre) else "keep"
+                method = down_mode if (src_fps > fps + 0.01 or fps_dropped_pre) else "keep"
             elif work_fps < fps - 0.01:
                 if args.interp in ("rife", "film"):
                     if (needs_clip_upscale and upscale_mode == "seedvr2") or needs_outpaint:
@@ -8871,8 +8992,11 @@ def join(args):
                     interp_filter = "minterpolate"
                 else:
                     method = "dup"
+            elif work_fps > fps + 0.01:
+                method = down_mode
+                interp_filter = down_mode if down_mode in ("optical", "blend") else "dup"
             elif src_fps > fps + 0.01 or fps_dropped_pre:
-                method = "drop"
+                method = down_mode
             else:
                 method = "keep"
             if single_smooth_ready:
@@ -8883,9 +9007,10 @@ def join(args):
                 nv = os.path.join(tmp, "norm_%02d.mp4" % i)
                 mi_cache_name = None
                 mi_hit = False
-                if interp_filter == "minterpolate" and cache_dir:
+                if interp_filter in ("minterpolate", "optical", "blend") and cache_dir:
                     mi_key = json.dumps({
-                        "v": 1,
+                        "v": 2,
+                        "filter": interp_filter,
                         "src": _sha256_file(src_for_norm),
                         "src_range": list(eff_src_range) if eff_src_range else None,
                         "w": width, "h": height,
@@ -8896,11 +9021,11 @@ def join(args):
                     }, sort_keys=True).encode("utf-8")
                     mi_cache_name = "norm_mi_%s.mp4" % hashlib.sha256(mi_key).hexdigest()[:24]
                     if _cache_fetch(cache_dir, mi_cache_name, nv):
-                        print(_msg("  cache hit (minterpolate): %s" % mi_cache_name,
-                                   "  кэш (minterpolate): %s" % mi_cache_name))
+                        print(_msg("  cache hit (%s): %s" % (interp_filter, mi_cache_name),
+                                   "  кэш (%s): %s" % (interp_filter, mi_cache_name)))
                         mi_hit = True
                 if not mi_hit:
-                    if interp_filter == "minterpolate":
+                    if interp_filter in ("minterpolate", "optical"):
                         pad_src = src_for_norm
                         if eff_src_range:
                             pad_src = os.path.join(tmp, "mitrim_%02d.mp4" % i)
@@ -9243,6 +9368,11 @@ def smooth(args):
         )
     )
     if is_dialog:
+        if len(paths) >= 2:
+            try:
+                _maybe_print_clip_overview([ffprobe(p) for p in paths], args, lang=lang)
+            except Exception:
+                pass
         prompt_smooth_dialog(args, here, lang=lang)
         if len(paths) == 1 and not getattr(args, "out", None) and not getattr(args, "out_dir", None):
             chosen_o, _ = _prompt_output_path_or_dir(None, lang=lang, is_dir=False)
@@ -9476,6 +9606,7 @@ def upscale(args):
         or need_fit_prompt
     )
     if is_dialog:
+        _maybe_print_clip_overview(infos, args, lang=lang)
         prompt_upscale_dialog(infos, args, here, lang=lang)
         ask_out_prompt = bool(getattr(args, "dialog", False)) or sys.stdin.isatty()
         if ask_out_prompt:
@@ -9539,6 +9670,7 @@ def _fps_one_clip(info, target_fps, out_path, args, here, cache_dir, report_out_
     height = int(info.get("height") or 1280)
     src_fps = float(info.get("fps") or 24.0)
     interp_mode = getattr(args, "interp", "rife") or "rife"
+    down_mode = getattr(args, "fps_down", "drop") or "drop"
 
     if abs(src_fps - target_fps) <= 0.01:
         ensure_parent_dir(out_path)
@@ -9554,7 +9686,7 @@ def _fps_one_clip(info, target_fps, out_path, args, here, cache_dir, report_out_
         report = {
             "fps": True, "skipped": True,
             "source": {"name": info["name"], "width": width, "height": height, "fps": src_fps, "frames": info["frames"]},
-            "target": {"width": width, "height": height, "fps": target_fps, "interp": interp_mode},
+            "target": {"width": width, "height": height, "fps": target_fps, "interp": interp_mode, "fps_down": down_mode},
             "output": out_info,
         }
         if report_out_path:
@@ -9617,15 +9749,28 @@ def _fps_one_clip(info, target_fps, out_path, args, here, cache_dir, report_out_
             else:
                 nv = rife_raw
         else:
-            use_interp = interp_mode if target_fps > src_fps + 0.01 else "dup"
-            method_tag = use_interp if target_fps > src_fps + 0.01 else "drop"
+            if target_fps > src_fps + 0.01:
+                use_interp = interp_mode
+                method_tag = use_interp
+            else:
+                use_interp = down_mode if down_mode in ("optical", "blend") else "dup"
+                method_tag = down_mode
             print(_msg(
                 "fps %s (%dx%d kept): %.3f -> %.3f fps (%s)" % (info["name"], width, height, src_fps, target_fps, method_tag),
                 "fps %s (%dx%d сохранён): %.3f -> %.3f fps (%s)" % (info["name"], width, height, src_fps, target_fps, method_tag),
             ))
-            normalize_clip(src_path, nv, width, height, target_fps, "pad",
+            fps_src_in = src_path
+            fps_src_range = src_range
+            if use_interp == "optical":
+                if fps_src_range:
+                    fps_trim = os.path.join(tmp, "fps_mitrim.mp4")
+                    trim_video(src_path, fps_trim, fps_src_range[0], fps_src_range[1] - fps_src_range[0], src_fps)
+                    fps_src_in = fps_trim
+                    fps_src_range = None
+                fps_src_in = pad_tail(fps_src_in, os.path.join(tmp, "fps_mipad.mp4"), src_fps)
+            normalize_clip(fps_src_in, nv, width, height, target_fps, "pad",
                            frames=expected, interp=use_interp, src_fps=src_fps,
-                           src_range=src_range, crop_anchor="center")
+                           src_range=fps_src_range, crop_anchor="center")
             if expected:
                 nv = ensure_frames(nv, expected, target_fps)
 
@@ -9645,7 +9790,7 @@ def _fps_one_clip(info, target_fps, out_path, args, here, cache_dir, report_out_
         report = {
             "fps": True, "skipped": False,
             "source": {"name": info["name"], "width": width, "height": height, "fps": src_fps, "frames": info["frames"]},
-            "target": {"width": width, "height": height, "fps": target_fps, "interp": interp_mode, "method": method_tag},
+            "target": {"width": width, "height": height, "fps": target_fps, "interp": interp_mode, "fps_down": down_mode, "method": method_tag},
             "output": out_info,
         }
         if report_out_path:
@@ -9688,10 +9833,17 @@ def fps(args):
 
     missing_fps = not getattr(args, "_fps_explicit", False)
     min_src_fps = min(float(i.get("fps") or 24.0) for i in infos) if infos else 24.0
+    max_src_fps = max(float(i.get("fps") or 24.0) for i in infos) if infos else 24.0
     need_interp_prompt = (
         not missing_fps
         and float(args.fps) > min_src_fps + 0.01
         and not getattr(args, "_interp_explicit", False)
+        and not getattr(args, "overwrite", False)
+    )
+    need_down_prompt = (
+        not missing_fps
+        and float(args.fps) < max_src_fps - 0.01
+        and not getattr(args, "_fps_down_explicit", False)
         and not getattr(args, "overwrite", False)
     )
     is_dialog = not bool(getattr(args, "auto", False)) and (
@@ -9699,8 +9851,10 @@ def fps(args):
         or sys.stdin.isatty()
         or missing_fps
         or need_interp_prompt
+        or need_down_prompt
     )
     if is_dialog:
+        _maybe_print_clip_overview(infos, args, lang=lang)
         prompt_fps_dialog(infos, args, here, lang=lang)
         ask_out_prompt = bool(getattr(args, "dialog", False)) or sys.stdin.isatty()
         if ask_out_prompt:
@@ -10186,6 +10340,9 @@ def main(argv=None):
         p.add_argument("--interp", choices=["dup", "minterpolate", "rife", "film"], default=default_interp,
                        help=T("FPS interpolation: rife, film, minterpolate, or dup",
                               "Интерполяция FPS: rife, film, minterpolate или dup"))
+        p.add_argument("--fps-down", choices=["drop", "optical", "blend"], default="drop",
+                       help=T("FPS downsampling: drop (fast), optical (minterpolate bidir), or blend (framerate)",
+                              "Понижение FPS: drop (быстро), optical (minterpolate bidir) или blend (смешение framerate)"))
         p.add_argument("--rife-chunk", type=int, default=48,
                        help=T("Clip chunk length (frames) for VFI FPS interpolation (default: 48)",
                               "Размер чанка (кадры) для VFI-интерполяции FPS (по умолч. 48)"))
@@ -10350,6 +10507,7 @@ def main(argv=None):
     args._crop_anchor_explicit = any(a == "--crop-anchor" or a.startswith("--crop-anchor=") for a in argv)
     args._outpaint_workflow_explicit = any(a == "--outpaint-workflow" or a.startswith("--outpaint-workflow=") for a in argv)
     args._interp_explicit = any(a == "--interp" or a.startswith("--interp=") for a in argv)
+    args._fps_down_explicit = any(a == "--fps-down" or a.startswith("--fps-down=") for a in argv)
     args._rife_chunk_explicit = any(a == "--rife-chunk" or a.startswith("--rife-chunk=") for a in argv)
     args._width_explicit = any(a == "--width" or a.startswith("--width=") for a in argv)
     args._height_explicit = any(a == "--height" or a.startswith("--height=") for a in argv)
