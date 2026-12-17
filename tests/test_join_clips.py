@@ -4270,3 +4270,167 @@ def test_clip_overview_and_fps_downsample_optical_blend(tmp_path):
     assert rep_opt["target"]["fps_down"] == "optical"
     assert rep_opt["target"]["method"] == "optical"
     assert round(jc.ffprobe(out_opt)["fps"], 1) == 30.0
+
+
+def test_clip_length_aware_auto_audio_no_echo_hum(tmp_path):
+    """Clip-length-aware auto audio keeps core of 5-10s clips untouched, routes morphs forward (r >= 0.78), and avoids lowpass/echo hum."""
+    import wave, struct, math, types
+    from unittest import mock
+
+    # 1. Budget scales cleanly with clip length (5s vs 10s) and protects clips with seams at both ends
+    c5_a, c5_b, rt5, rmin5, _ = jc._clip_audio_seam_budget(5.0, 5.0, 0.20, orig_a=5.0, orig_b=5.0)
+    c10_a, c10_b, rt10, rmin10, _ = jc._clip_audio_seam_budget(10.0, 10.0, 0.40, orig_a=10.0, orig_b=10.0)
+    assert c5_a <= 5.0 * 0.30 and rt5 >= 0.80 and rmin5 >= 0.70
+    assert c10_a <= 10.0 * 0.24 and rt10 >= 0.84 and rmin10 >= 0.75
+    # Clip whose head already spent 1.4s on previous seam gets tightly bounded tail budget
+    c5_tail_rem, _, _, _, _ = jc._clip_audio_seam_budget(3.6, 5.0, 0.20, orig_a=5.0, orig_b=5.0)
+    assert c5_tail_rem <= 5.0 * 0.48 - 1.4 + 1e-6
+
+    # 2. 3-clip 5.0s chain @ 60fps with 10-frame morphs (0.167s <= 0.22s): auto routes to forward morph_stretch
+    #    (zero areverse echo, zero lowpass=2200 hum, gentle single-stage atempo, middle clip keeps > 50% untouched)
+    c1 = str(tmp_path / "m5_1.mp4")
+    c2 = str(tmp_path / "m5_2.mp4")
+    c3 = str(tmp_path / "m5_3.mp4")
+    for cp, col, freq in ((c1, "red", 330), (c2, "green", 523), (c3, "blue", 659)):
+        jc.run([
+            "ffmpeg", "-y", "-v", "error",
+            "-f", "lavfi", "-i", f"color=c={col}:s=160x284:r=60:d=5.0000",
+            "-f", "lavfi", "-i", f"sine=frequency={freq}:duration=5.0000",
+            "-c:v", "libx264", "-crf", "18", "-pix_fmt", "yuv420p",
+            "-c:a", "aac", "-shortest", cp,
+        ])
+    w1, w2, w3 = str(tmp_path / "w1.wav"), str(tmp_path / "w2.wav"), str(tmp_path / "w3.wav")
+    jc.extract_audio(c1, w1, 5.0)
+    jc.extract_audio(c2, w2, 5.0)
+    jc.extract_audio(c3, w3, 5.0)
+    zone_src = str(tmp_path / "z10.mp4")
+    _make_clip(zone_src, "purple", frames=18, w=160, h=284, fps=60)
+
+    out_m = str(tmp_path / "auto_5s_morph.mp4")
+    args_m = types.SimpleNamespace(
+        mode="auto", seam_mode="auto", seam_vfi="film", auto_cut="auto",
+        fade_ms=400, user_workflow=None, seam_multiplier=None,
+        comfy_input=None, comfy_url="http://127.0.0.1:8188",
+        _vfi_block_reason=None, no_auto_morph=False, seam_preset=None,
+        seam_override=None, seam_length="medium", rife_k=10,
+        no_audio_crossfade=False, audio_mode="auto", audio_fade_ms=None,
+        audio_curve=None, dip_ms=60, _dip_ms_explicit=False,
+        morph_audio="auto", audio_silence="off", audio_override=None,
+        out=out_m, workflow=os.path.join(REPO, "video_join_v4_api.json"), keep_temp=False,
+    )
+    rep_m = {"seams": []}
+    seams_m = [
+        {"index": 0, "from": "m5_1.mp4", "to": "m5_2.mp4", "matched": False, "a_index": 299, "b_index": 0,
+         "zncc": 0.92, "ssim": 0.72, "dluma": 2.0, "jump_ratio": 3.0, "ssim_drop": 0.22, "class": "same_plan"},
+        {"index": 1, "from": "m5_2.mp4", "to": "m5_3.mp4", "matched": False, "a_index": 299, "b_index": 0,
+         "zncc": 0.92, "ssim": 0.72, "dluma": 2.0, "jump_ratio": 3.0, "ssim_drop": 0.22, "class": "different"},
+    ]
+    mtmp = str(tmp_path / "mtmp")
+    os.makedirs(mtmp, exist_ok=True)
+    with mock.patch("join_clips.run_seam_interpolation", return_value=zone_src):
+        jc._assemble_segments_and_audio(
+            [c1, c2, c3], [w1, w2, w3], [300, 300, 300], seams_m, args_m, 60.0,
+            160, 284, mtmp, REPO, rep_m,
+        )
+    assert rep_m["seams"][0]["audio"] == "morph_stretch"
+    assert rep_m["seams"][1]["audio"] == "morph_stretch"
+    assert rep_m["seams"][0]["audio_detail"]["curve"] == "tri"
+    assert rep_m["seams"][1]["audio_detail"]["curve"] == "hsin"
+
+    # Output audio duration matches video & stays smooth without silence dips across all seams
+    wm = str(tmp_path / "auto_5s_morph.wav")
+    jc.extract_audio(out_m, wm, None)
+    with wave.open(wm, "rb") as wf:
+        sr, ch, nf_w = wf.getframerate(), wf.getnchannels(), wf.getnframes()
+        wf.setpos(int(4.60 * sr))
+        raw_s0 = wf.readframes(int(0.95 * sr))
+    vals = struct.unpack("<%dh" % (len(raw_s0) // 2), raw_s0)
+    step = int(0.02 * sr) * ch
+    bins = [math.sqrt(sum(v * v for v in vals[i * step:(i + 1) * step]) / max(1, 32768.0 * 32768.0 * step))
+            for i in range(max(1, len(vals) // step))]
+    assert min(bins) > 0.038, f"Unexpected audio dip across 5s auto morph seam: {bins}"
+    assert max(bins) < 0.085, f"Unexpected +3dB audio bump across 5s auto morph seam: {bins}"
+
+    # 3. Direct build_morph_bridge_audio(warm_lowpass=True) preserves upper mids (4kHz sine not crushed by 2.2kHz lowpass)
+    w_hi1 = str(tmp_path / "hi1.wav")
+    w_hi2 = str(tmp_path / "hi2.wav")
+    jc.run(["ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i", "sine=frequency=4000:sample_rate=48000:duration=2.0", "-c:a", "pcm_s16le", w_hi1])
+    jc.run(["ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i", "sine=frequency=4000:sample_rate=48000:duration=2.0", "-c:a", "pcm_s16le", w_hi2])
+    z_amb = str(tmp_path / "z_amb_hi.wav")
+    jc.build_morph_bridge_audio([w_hi1, w_hi2], [(0.0, 2.0), (0.0, 2.0)], 0, 12, 24.0, z_amb, tail_cap=0.15, warm_lowpass=True)
+    with wave.open(z_amb, "rb") as wf:
+        raw_a = wf.readframes(int(0.02 * wf.getframerate()))
+    va = struct.unpack("<%dh" % (len(raw_a) // 2), raw_a)
+    rms_4k = math.sqrt(sum(v * v for v in va) / max(1, len(va))) / 32768.0
+    assert rms_4k > 0.015, f"4kHz content crushed by excessive lowpass in ambient bridge: rms={rms_4k}"
+
+
+def test_audio_only_mode_and_auto_out_extension(tmp_path):
+    """--audio-only and automatic detection from audio --out extensions (.m4a/.wav/.mp3) calculate timeline without video rendering."""
+    c60 = str(tmp_path / "clip_60.mp4")
+    c24 = str(tmp_path / "clip_24.mp4")
+    _make_clip(c60, "red", frames=60, w=160, h=284, fps=60)
+    _make_clip(c24, "blue", frames=24, w=320, h=180, fps=24)
+
+    # 1. Explicit join --audio-only without --out -> outputs joined_audio.m4a (audio-only)
+    out_dir1 = tmp_path / "out_auto"
+    r1 = _run_cli([
+        "join", "--input", c60, c24, "--out-dir", str(out_dir1),
+        "--audio-only", "--auto", "--log",
+    ])
+    assert r1.returncode == 0, r1.stderr + r1.stdout
+    default_m4a = out_dir1 / "joined_audio.m4a"
+    assert default_m4a.is_file()
+    info1 = jc.ffprobe(str(default_m4a))
+    assert not info1["has_video"] and info1["has_audio"]
+    rep1 = json.load(open(str(out_dir1 / "joined_audio.report.json"), encoding="utf-8"))
+    assert rep1["audio_only"] is True
+    assert rep1["estimated_video_frames"] > 0
+
+    # 2. Smart auto-detection: --out mix.m4a WITHOUT subcommand and WITHOUT --audio-only flag
+    mix_m4a = str(tmp_path / "mix.m4a")
+    r2 = _run_cli(["--input", c60, c24, "--out", mix_m4a, "--auto", "--log"])
+    assert r2.returncode == 0, r2.stderr + r2.stdout
+    assert os.path.isfile(mix_m4a)
+    info2 = jc.ffprobe(mix_m4a)
+    assert not info2["has_video"] and info2["has_audio"]
+    rep2 = json.load(open(str(tmp_path / "mix.report.json"), encoding="utf-8"))
+    assert rep2["audio_only"] is True and rep2["audio_only_auto"] is True
+
+    # 3. Video timeline dialog with differing FPS (60/24 -> 48fps) + auto + morph (2) + long (3) + audio auto (1):
+    #    skips pixel/upscale/interp menus, calculates extra morph frames without ComfyUI, exports audio only!
+    dlg_m4a = str(tmp_path / "dlg_morph.m4a")
+    r3 = _run_cli(
+        ["join", "--input", c60, c24, "--out", dlg_m4a, "--dialog", "--lang", "en", "--log"],
+        stdin_text="48\n2\n3\n1\n1\n",
+    )
+    assert r3.returncode == 0, r3.stderr + r3.stdout
+    assert "Target resolution:" not in r3.stdout
+    assert "Choose upscale method:" not in r3.stdout
+    assert "FPS interpolation" not in r3.stdout
+    assert "Target FPS:" in r3.stdout
+    assert "=== Join: Video Seam settings ===" in r3.stdout
+    assert "=== Join: Audio settings ===" in r3.stdout
+    info3 = jc.ffprobe(dlg_m4a)
+    assert not info3["has_video"] and info3["has_audio"]
+    rep3 = json.load(open(str(tmp_path / "dlg_morph.report.json"), encoding="utf-8"))
+    assert rep3["audio_only"] is True and rep3["audio_only_auto"] is True
+    assert rep3["target"]["fps"] == 48.0
+    assert rep3["estimated_video_frames"] >= 96  # ~2.0s base @ 48fps + morph/seam framing
+    assert abs(info3["duration"] - rep3["estimated_video_duration"]) < 0.08
+
+    # 4. xfade mode with .wav output (auto-detected) + pure audio inputs -> .mp3
+    xf_wav = str(tmp_path / "xf.wav")
+    r4 = _run_cli([
+        "join", "--input", c60, c24, "--out", xf_wav,
+        "--mode", "xfade", "--xfade-ms", "150", "--auto",
+    ])
+    assert r4.returncode == 0, r4.stderr + r4.stdout
+    info4 = jc.ffprobe(xf_wav)
+    assert not info4["has_video"] and info4["has_audio"]
+
+    out_mp3 = str(tmp_path / "pure.mp3")
+    r5 = _run_cli(["join", "--input", xf_wav, mix_m4a, "--out", out_mp3, "--auto"])
+    assert r5.returncode == 0, r5.stderr + r5.stdout
+    info5 = jc.ffprobe(out_mp3)
+    assert not info5["has_video"] and info5["has_audio"] and info5["duration"] > 2.5

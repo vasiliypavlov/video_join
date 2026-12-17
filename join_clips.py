@@ -107,6 +107,14 @@ except ImportError:  # numpy не обязателен: сравнение ка�
     np = None
 
 VIDEO_EXT = {".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v", ".wmv", ".flv", ".ts", ".mp4v", ".mpeg", ".mpg"}
+AUDIO_EXT = {".wav", ".m4a", ".aac", ".mp3", ".flac", ".ogg", ".opus", ".wma", ".aiff", ".aif"}
+
+
+def _is_audio_output_path(path):
+    """Возвращает True, если расширение выходного пути относится к аудиоформатам."""
+    if not path:
+        return False
+    return os.path.splitext(str(path))[1].lower() in AUDIO_EXT
 AUDIO_RATE = 48000
 AUDIO_CHANNELS = "stereo"
 DEFAULT_HARD_CUT_DECLICK_MS = 15
@@ -859,7 +867,7 @@ def resolve_ambiguous_clip_order(paths, scan, input_dir, lang="en"):
     return chosen
 
 
-def collect_clips(input_dir, files=None, pattern=None):
+def collect_clips(input_dir, files=None, pattern=None, allow_audio=False):
     if files:
         paths = list(files)
         for p in paths:
@@ -867,15 +875,20 @@ def collect_clips(input_dir, files=None, pattern=None):
                 raise SystemExit("файл не найден: %s" % p)
     else:
         paths = []
+        audio_paths = []
         for name in os.listdir(input_dir):
             full = os.path.join(input_dir, name)
             if name.startswith("join_video_") or not os.path.isfile(full):
                 continue
-            if os.path.splitext(name)[1].lower() not in VIDEO_EXT:
-                continue
             if pattern and pattern not in name:
                 continue
-            paths.append(full)
+            ext = os.path.splitext(name)[1].lower()
+            if ext in VIDEO_EXT:
+                paths.append(full)
+            elif allow_audio and ext in AUDIO_EXT:
+                audio_paths.append(full)
+        if not paths and audio_paths:
+            paths = audio_paths
     if not files:
         # в папке сортируем естественным порядком (video_2 раньше video_10)
         paths = sorted(paths, key=natural_key)
@@ -1135,12 +1148,45 @@ def _dip_zone_audio_midpoint(zone_audio, out_wav, dur, fade_d, curve="qsin"):
     return out_wav
 
 
-def build_morph_bridge_audio(auds, base, seam, zone, fps, out, tail_cap=None, warm_lowpass=False):
-    """Audio Crossfade для вставляемого морф-моста (без тишины и без щелчков).
+def _clip_audio_seam_budget(rem_a, rem_b, dur_zone=0.0, orig_a=None, orig_b=None):
+    """Рассчитывает адаптивные лимиты аудио-окна под длину склеиваемых клипов.
 
-    Для коротких мостов (<= 220 мс) плавно смыкает микро-хвосты A и B.
-    Для длинного режима ambient ограничивает длину хвостов (tail_cap <= 150 мс) и смягчает
-    тембр (lowpass), чтобы слова и музыка не звучали задом наперёд.
+    Короткие ролики (5-10 с) не терпят агрессивного растяжения WSOLA (r < 0.70) и
+    захвата >30% длины: масштабируем окно под длину клипа, чтобы избежать гула и эха.
+    Возвращает (max_win_a, max_win_b, r_target, r_min, max_ov).
+    """
+    rem_a = max(0.0, float(rem_a))
+    rem_b = max(0.0, float(rem_b))
+    dur_zone = max(0.0, float(dur_zone))
+    ref_len = min(rem_a, rem_b)
+    if ref_len >= 12.0:
+        frac, abs_cap, r_target, r_min, max_ov = 0.18, 2.40, 0.88, 0.78, 0.30
+    elif ref_len >= 6.5:
+        frac, abs_cap, r_target, r_min, max_ov = 0.22, 2.00, 0.85, 0.75, 0.26
+    elif ref_len >= 3.2:
+        frac, abs_cap, r_target, r_min, max_ov = 0.28, 1.50, 0.81, 0.70, 0.22
+    else:
+        frac, abs_cap, r_target = 0.38, 1.20, 0.74
+        r_min = 0.45 if ref_len < 2.2 else 0.62
+        max_ov = min(0.20, max(0.06, dur_zone * 0.45))
+
+    def _side_cap(rem, orig):
+        core_keep = min(0.35, rem * 0.35)
+        cap = min(rem * frac, abs_cap, max(0.0, rem - core_keep))
+        if orig is not None and orig > 0 and rem < orig:
+            used_other = max(0.0, float(orig) - rem)
+            max_total_frac = 0.60 if ref_len < 3.2 else 0.48
+            cap = min(cap, max(0.0, float(orig) * max_total_frac - used_other))
+        return cap
+
+    return _side_cap(rem_a, orig_a), _side_cap(rem_b, orig_b), r_target, r_min, max_ov
+
+
+def build_morph_bridge_audio(auds, base, seam, zone, fps, out, tail_cap=None, warm_lowpass=False):
+    """Audio Crossfade для вставляемого морф-моста (без тишины, гула и эхо-хвостов).
+
+    Ограничивает длину краевых затуханий (<= 75-85 мс, ниже порога заметного эха),
+    убирает саб-басовый гул на сложении (highpass) и не режет верхнюю середину до 2.2 кГц.
     """
     dur = zone / float(fps)
     if dur <= 0.0:
@@ -1150,20 +1196,26 @@ def build_morph_bridge_audio(auds, base, seam, zone, fps, out, tail_cap=None, wa
         return out
     a_start, a_end = base[seam]
     b_start, b_end = base[seam + 1]
-    # Пропускаем мёртвые нулевые миллисекунды на краях (AAC-прайминг <= 80 мс), чтобы areverse не дублировал тишину
+    # Пропускаем мёртвые нулевые миллисекунды на краях (AAC-прайминг <= 80 мс)
     _, _micro_ta, _p75_a = detect_audio_edge_silence(auds[seam], a_start, a_end, bin_ms=10)
     _micro_hb, _, _p75_b = detect_audio_edge_silence(auds[seam + 1], b_start, b_end, bin_ms=10)
     if 0.0 < _micro_ta <= 0.08 and (a_end - a_start - _micro_ta) >= max(dur, 0.12):
         a_end -= _micro_ta
     if 0.0 < _micro_hb <= 0.08 and (b_end - b_start - _micro_hb) >= max(dur, 0.12):
         b_start += _micro_hb
-    max_tail = tail_cap if tail_cap is not None else dur
+    # Короткие края <= 75-85 мс не дают эха и не требуют низкочастотной мути 2.2 кГц
+    if warm_lowpass:
+        max_tail = min(tail_cap if tail_cap is not None else 0.085, 0.085)
+    else:
+        max_tail = min(tail_cap, 0.075) if tail_cap is not None else min(dur, 0.075)
     wa = min(dur, max_tail, max(a_end - a_start, 0.0))
     wb = min(dur, max_tail, max(b_end - b_start, 0.0))
     fmt = "aresample=%d,aformat=channel_layouts=%s" % (AUDIO_RATE, AUDIO_CHANNELS)
     if warm_lowpass:
-        fmt += ",lowpass=f=2200"
-    curve = "exp" if warm_lowpass else "qsin"
+        fmt += ",highpass=f=60,lowpass=f=6500"
+    else:
+        fmt += ",highpass=f=40"
+    curve = "exp" if warm_lowpass else "tri"
     inputs = ["-f", "lavfi", "-i",
               "anullsrc=r=%d:cl=%s:d=%.6f" % (AUDIO_RATE, AUDIO_CHANNELS, dur)]
     parts = ["[0:a]atrim=0:%.6f,asetpts=PTS-STARTPTS[sil]" % dur]
@@ -1200,18 +1252,22 @@ def build_morph_bridge_audio(auds, base, seam, zone, fps, out, tail_cap=None, wa
     return out
 
 
-def build_morph_stretch_audio(aud_a, seg_a_end, aud_b, seg_b_start, win_a, win_b, dur, out, curve="qsin"):
-    """Растягивает хвост A и голову B вперёд (WSOLA atempo) без обратного воспроизведения.
+def build_morph_stretch_audio(aud_a, seg_a_end, aud_b, seg_b_start, win_a, win_b, dur, out,
+                              curve="hsin", ov_override=None):
+    """Растягивает хвост A и голову B вперёд (мягкий atempo без обратного воспроизведения).
 
     Длина результата строго равна win_a + dur + win_b; начало и конец сфазированы
     с прилегающими сольными сегментами A и B.
     """
-    ov = min(MAX_AUDIO_OVERLAP_S, max(0.08, dur * 0.45), win_a + dur * 0.4, win_b + dur * 0.4)
+    if ov_override is not None and ov_override > 0:
+        ov = min(float(ov_override), win_a + dur * 0.4, win_b + dur * 0.4)
+    else:
+        ov = min(MAX_AUDIO_OVERLAP_S, max(0.06, dur * 0.40), max(0.06, min(win_a, win_b) * 0.35))
     half_ext = (dur + ov) / 2.0
     out_a = win_a + half_ext
     out_b = win_b + half_ext
-    r_a = max(0.25, win_a / (out_a + 0.035))
-    r_b = max(0.25, win_b / (out_b + 0.035))
+    r_a = max(0.25, win_a / (out_a + 0.008))
+    r_b = max(0.25, win_b / (out_b + 0.008))
     fmt = "aresample=%d,aformat=channel_layouts=%s" % (AUDIO_RATE, AUDIO_CHANNELS)
     declick_tail = min(0.015, win_b * 0.25, out_b * 0.25)
     inputs = [
@@ -1288,9 +1344,11 @@ def build_compensated_crossfade_audio(aud_a, a_end, aud_b, b_start, dur_ov, out,
         return out, used_slack, 0.0, used_slack
 
     need = dur_ov - used_slack
-    win_a = min(max(need * 1.35, 0.20), avail_a * 0.45)
-    win_b = min(max(need * 1.35, 0.20), avail_b * 0.45)
-    max_need = min(need, win_a * 1.25, win_b * 1.25)
+    cap_a, cap_b, r_target, r_min, _ = _clip_audio_seam_budget(avail_a, avail_b, dur_zone=need)
+    win_a = min(cap_a if cap_a > 0.05 else avail_a * 0.40, max(need * (r_target / max(1.0 - r_target, 0.05)), need * 1.5, 0.20))
+    win_b = min(cap_b if cap_b > 0.05 else avail_b * 0.40, max(need * (r_target / max(1.0 - r_target, 0.05)), need * 1.5, 0.20))
+    max_r_ratio = (1.0 - r_min) / max(r_min, 0.25)
+    max_need = min(need, win_a * 2.0 * max_r_ratio, (used_slack + win_b) * 2.0 * max_r_ratio)
     if win_a < 0.025 or win_b < 0.025 or max_need < 0.005:
         if used_slack >= 0.008:
             build_exact_overlap_audio(aud_a, a_end, aud_b, b_start, used_slack, out, curve=c)
@@ -1302,8 +1360,8 @@ def build_compensated_crossfade_audio(aud_a, a_end, aud_b, b_start, dur_ov, out,
     out_dur = win_a + win_b
     out_a = win_a + need * 0.5
     out_b = used_slack + win_b + need * 0.5
-    r_a = max(0.35, min(1.0, win_a / (out_a + 0.012)))
-    r_b = max(0.35, min(1.0, (used_slack + win_b) / (out_b + 0.012)))
+    r_a = max(0.35, min(1.0, win_a / (out_a + 0.008)))
+    r_b = max(0.35, min(1.0, (used_slack + win_b) / (out_b + 0.008)))
 
     fmt = "aresample=%d,aformat=channel_layouts=%s" % (AUDIO_RATE, AUDIO_CHANNELS)
     run(["ffmpeg", "-y", "-v", "error",
@@ -1427,26 +1485,40 @@ def build_silence_bridge_audio(aud_a, a_end, aud_b, b_start, dur_zone, out,
     if (trail_a + head_b < 0.020) or avail_a < 0.50 or avail_b < 0.50:
         return None, 0.0, 0.0, 0.0, 0.0
 
-    max_win_a = min(avail_a * 0.88, max(0.45, avail_a - 0.25)) if avail_a >= 1.20 else avail_a * 0.80
-    max_win_b = min(avail_b * 0.88, max(0.45, avail_b - 0.25)) if avail_b >= 1.20 else avail_b * 0.80
-    win_a = min(max_win_a, max(1.05, trail_a * 2.30 + 0.70))
-    win_b = min(max_win_b, max(1.05, head_b * 2.30 + 0.70))
-    if win_a < 0.40 or win_b < 0.40:
-        return None, 0.0, 0.0, 0.0, 0.0
+    def _bridge_side_limits(avail, gap):
+        if avail >= 7.0:
+            cap = min(avail * 0.38, 3.20, max(0.45, avail - 0.50))
+            r_tgt, r_lo = 0.82, 0.64
+        elif avail >= 3.5:
+            frac = 0.58 if gap > avail * 0.28 else 0.42
+            cap = min(avail * frac, max(0.45, avail - 0.35))
+            r_tgt, r_lo = 0.78, 0.58
+        else:
+            cap = min(avail * 0.82, max(0.40, avail - 0.22))
+            r_tgt = 0.72
+            r_lo = 0.43 if gap > avail * 0.25 else 0.56
+        return cap, r_tgt, r_lo
+
+    max_win_a, rt_a, rmin_a = _bridge_side_limits(avail_a, trail_a)
+    max_win_b, rt_b, rmin_b = _bridge_side_limits(avail_b, head_b)
 
     if desired_ov is not None and desired_ov > 0:
-        ov = max(0.08, min(0.85, float(desired_ov)))
+        ov_est = max(0.05, min(0.65, float(desired_ov)))
     else:
-        ov = max(0.24, min(0.65, 0.22 + 0.28 * (trail_a + head_b) + 0.35 * dur_zone))
-    ov = min(ov, min(win_a, win_b) * 0.60)
+        ov_est = max(0.045, min(0.35, 0.04 + 0.20 * (trail_a + head_b) + 0.25 * dur_zone))
+    half_ext_est = (dur_zone + ov_est) * 0.5
+    win_a = min(max_win_a, max(0.36, trail_a + max(0.32, (trail_a + half_ext_est) * (rt_a / max(1.0 - rt_a, 0.1)))))
+    win_b = min(max_win_b, max(0.36, head_b + max(0.32, (head_b + half_ext_est) * (rt_b / max(1.0 - rt_b, 0.1)))))
+    if win_a < 0.32 or win_b < 0.32:
+        return None, 0.0, 0.0, 0.0, 0.0
 
+    ov = min(ov_est, min(win_a, win_b) * 0.55)
     half_ext = (dur_zone + ov) * 0.5
     out_a = win_a + half_ext
     out_b = win_b + half_ext
     ov = min(ov, min(out_a, out_b) * 0.85)
-    r_min = 0.42
-    max_trim_a = max(0.0, min(2.60, win_a - max(0.22, r_min * (out_a + 0.012))))
-    max_trim_b = max(0.0, min(2.60, win_b - max(0.22, r_min * (out_b + 0.012))))
+    max_trim_a = max(0.0, min(2.60, win_a - max(0.22, rmin_a * (out_a + 0.008))))
+    max_trim_b = max(0.0, min(2.60, win_b - max(0.22, rmin_b * (out_b + 0.008))))
 
     trim_a = min(trail_a, max_trim_a)
     trim_b = min(head_b, max_trim_b)
@@ -1455,8 +1527,8 @@ def build_silence_bridge_audio(aud_a, a_end, aud_b, b_start, dur_zone, out,
 
     act_a = max(0.18, win_a - trim_a)
     act_b = max(0.18, win_b - trim_b)
-    r_a = max(0.25, min(1.0, act_a / (out_a + 0.010)))
-    r_b = max(0.25, min(1.0, act_b / (out_b + 0.010)))
+    r_a = max(0.25, min(1.0, act_a / (out_a + 0.008)))
+    r_b = max(0.25, min(1.0, act_b / (out_b + 0.008)))
     out_dur = win_a + dur_zone + win_b
 
     fmt = "aresample=%d,aformat=channel_layouts=%s" % (AUDIO_RATE, AUDIO_CHANNELS)
@@ -1641,6 +1713,34 @@ def mux(video, audio, out):
          "-map", "0:v:0", "-map", "1:a:0", "-af", "apad", "-t", "%.6f" % dur,
          "-c:v", "copy", "-c:a", "aac", "-b:a", "192k", out])
     return out
+
+
+def export_audio_only(wav_path, out_path):
+    """Экспортирует готовую WAV-дорожку (48 кГц стерео) в выбранный аудиоформат без видеопотока."""
+    ensure_parent_dir(out_path)
+    ext = os.path.splitext(out_path)[1].lower()
+    if ext == ".wav":
+        if os.path.abspath(wav_path) != os.path.abspath(out_path):
+            shutil.copyfile(wav_path, out_path)
+        return out_path
+    if ext in (".m4a", ".mp4", ".mov"):
+        codec_args = ["-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart"]
+    elif ext == ".aac":
+        codec_args = ["-c:a", "aac", "-b:a", "192k"]
+    elif ext == ".mp3":
+        codec_args = ["-c:a", "libmp3lame", "-b:a", "192k"]
+    elif ext == ".flac":
+        codec_args = ["-c:a", "flac"]
+    elif ext == ".ogg":
+        codec_args = ["-c:a", "libvorbis", "-q:a", "6"]
+    elif ext == ".opus":
+        codec_args = ["-c:a", "libopus", "-b:a", "160k"]
+    elif ext in (".aiff", ".aif"):
+        codec_args = ["-c:a", "pcm_s16be"]
+    else:
+        codec_args = ["-c:a", "aac", "-b:a", "192k"]
+    run(["ffmpeg", "-y", "-v", "error", "-i", wav_path, "-vn"] + codec_args + [out_path])
+    return out_path
 
 
 # --------------------------------------------------------------------------- ComfyUI (RIFE-зоны)
@@ -4269,7 +4369,11 @@ def _maybe_print_clip_overview(infos, args, lang="en"):
         rdur = float(inf.get("duration") or 0.0)
         if rdur <= 0 and rfps > 0 and inf.get("frames"):
             rdur = float(inf["frames"]) / rfps
-        print("  %*d) %s  (%dx%d, %.1ffps, %.1fs)" % (idx_w, idx, name, rw, rh, rfps, rdur))
+        if inf.get("has_video", True) and rw > 0 and rh > 0:
+            print("  %*d) %s  (%dx%d, %.1ffps, %.1fs)" % (idx_w, idx, name, rw, rh, rfps, rdur))
+        else:
+            acodec = inf.get("audio_codec") or "audio"
+            print("  %*d) %s  (%s, %.1fs)" % (idx_w, idx, name, acodec, rdur))
 
 
 def _prompt_fps_down_menu(max_fps, fps, args, lang="en"):
@@ -4725,13 +4829,16 @@ def prompt_target_format(infos, args, here, lang="en", force_dialog=False, force
                 fps_counts[key] = 0
             fps_counts[key] += 1
 
+    audio_only = bool(getattr(args, "audio_only", False))
     need_res_prompt = (
-        (force_dialog or len(ordered_sizes) > 1)
+        not audio_only
+        and (force_dialog or len(ordered_sizes) > 1)
         and args.width is None
         and args.height is None
     )
     need_fps_prompt = (
-        (force_dialog or len(ordered_fps) > 1)
+        (len(ordered_fps) > 1 or (force_dialog and not audio_only))
+        and bool(ordered_fps)
         and args.fps is None
         and not getattr(args, "_fps_pick_explicit", False)
     )
@@ -4740,24 +4847,28 @@ def prompt_target_format(infos, args, here, lang="en", force_dialog=False, force
     pre_downscale_any = any(rw > def_w or rh > def_h for (rw, rh) in ordered_sizes)
     pre_upscale_any = any(rw < def_w or rh < def_h for (rw, rh) in ordered_sizes)
     need_explicit_fit = (
-        (pre_aspect_diff or pre_downscale_any)
+        not audio_only
+        and (pre_aspect_diff or pre_downscale_any)
         and not getattr(args, "_fit_explicit", False)
         and not getattr(args, "_crop_anchor_explicit", False)
         and (force_dialog or len(ordered_sizes) > 1 or getattr(args, "_width_explicit", False) or getattr(args, "_height_explicit", False))
     )
     need_explicit_up = (
-        pre_upscale_any
+        not audio_only
+        and pre_upscale_any
         and force_dialog
         and not getattr(args, "_upscale_explicit", False)
     )
     need_explicit_interp = (
-        force_dialog
+        not audio_only
+        and force_dialog
         and ordered_fps
         and def_fps > min(ordered_fps) + 0.01
         and not getattr(args, "_interp_explicit", False)
     )
     need_explicit_down = (
-        (force_dialog or len(ordered_fps) > 1 or getattr(args, "_fps_explicit", False))
+        not audio_only
+        and (force_dialog or len(ordered_fps) > 1 or getattr(args, "_fps_explicit", False))
         and ordered_fps
         and def_fps < max(ordered_fps) - 0.01
         and not getattr(args, "_fps_down_explicit", False)
@@ -4878,8 +4989,8 @@ def prompt_target_format(infos, args, here, lang="en", force_dialog=False, force
     downscale_any = any(rw > width or rh > height for (rw, rh) in ordered_sizes)
     upscale_candidates = [(rw, rh) for (rw, rh) in ordered_sizes if rw < width or rh < height]
     upscale_chosen_in_fit = False
-    allow_fit_prompts = (need_res_prompt or force_dialog or downscale_any)
-    allow_up_prompts = (need_res_prompt or force_dialog)
+    allow_fit_prompts = (not audio_only) and (need_res_prompt or force_dialog or downscale_any)
+    allow_up_prompts = (not audio_only) and (need_res_prompt or force_dialog)
 
     def _apply_fit_token(tok):
         t = tok.strip().lower()
@@ -5228,7 +5339,7 @@ def prompt_target_format(infos, args, here, lang="en", force_dialog=False, force
             ))
 
     min_f_for_interp = min(ordered_fps) if ordered_fps else def_fps
-    if (need_fps_prompt or need_explicit_interp) and not eof_hit and not getattr(args, "_interp_explicit", False) and fps > min_f_for_interp + 0.01:
+    if not audio_only and (need_fps_prompt or need_explicit_interp) and not eof_hit and not getattr(args, "_interp_explicit", False) and fps > min_f_for_interp + 0.01:
         min_f = min_f_for_interp
         print(_tr(
             lang,
@@ -5287,7 +5398,7 @@ def prompt_target_format(infos, args, here, lang="en", force_dialog=False, force
                       "  Введите 1 (dup), 2 (minterpolate), 3 (rife) или 4 (film)."))
 
     max_f_for_down = max(ordered_fps) if ordered_fps else def_fps
-    if (need_fps_prompt or need_explicit_down) and not eof_hit and not getattr(args, "_fps_down_explicit", False) and fps < max_f_for_down - 0.01:
+    if not audio_only and (need_fps_prompt or need_explicit_down) and not eof_hit and not getattr(args, "_fps_down_explicit", False) and fps < max_f_for_down - 0.01:
         eof_hit = _prompt_fps_down_menu(max_f_for_down, fps, args, lang=lang)
         if not eof_hit:
             prompted_any = True
@@ -5304,10 +5415,13 @@ def prompt_target_format(infos, args, here, lang="en", force_dialog=False, force
                 replay.extend(["--upscale", args.upscale])
         if need_fps_prompt or need_explicit_down or need_explicit_interp:
             replay.extend(["--fps", _format_fps_token(fps)])
-            if ordered_fps and fps > min(ordered_fps) + 0.01:
-                replay.extend(["--interp", args.interp])
-            if ordered_fps and fps < max(ordered_fps) - 0.01:
-                replay.extend(["--fps-down", getattr(args, "fps_down", "drop") or "drop"])
+            if not audio_only:
+                if ordered_fps and fps > min(ordered_fps) + 0.01:
+                    replay.extend(["--interp", args.interp])
+                if ordered_fps and fps < max(ordered_fps) - 0.01:
+                    replay.extend(["--fps-down", getattr(args, "fps_down", "drop") or "drop"])
+        if audio_only and not _is_audio_output_path(getattr(args, "out", None)):
+            replay.append("--audio-only")
         if replay:
             print(_tr(
                 lang,
@@ -6240,13 +6354,14 @@ def morph_block_reason(args, here):
         return _msg("ComfyUI is disabled (--seam-vfi none)", "ComfyUI не задан (--seam-vfi none)")
     if getattr(args, "no_auto_morph", False):
         return _msg("morph disabled (--no-auto-morph)", "морф запрещён (--no-auto-morph)")
-    comfy_input = getattr(args, "comfy_input", None)
-    if comfy_input:
-        if not os.path.isdir(comfy_input):
-            return _msg("--comfy-input directory not found: %s" % comfy_input,
-                        "папка --comfy-input не найдена: %s" % comfy_input)
-    elif not getattr(args, "comfy_url", None):
-        return _msg("--comfy-url is not set", "не задан --comfy-url")
+    if not getattr(args, "audio_only", False):
+        comfy_input = getattr(args, "comfy_input", None)
+        if comfy_input:
+            if not os.path.isdir(comfy_input):
+                return _msg("--comfy-input directory not found: %s" % comfy_input,
+                            "папка --comfy-input не найдена: %s" % comfy_input)
+        elif not getattr(args, "comfy_url", None):
+            return _msg("--comfy-url is not set", "не задан --comfy-url")
     wf = getattr(args, "user_workflow", None) or os.path.join(here, SEAM_WORKFLOWS[("morph", backend)])
     if not os.path.exists(wf):
         return _msg("morph workflow not found", "нет воркфлоу морфа")
@@ -6260,13 +6375,14 @@ def vfi_crossfade_block_reason(args, here):
     backend = getattr(args, "seam_vfi", "none")
     if backend == "none":
         return _msg("ComfyUI is disabled (--seam-vfi none)", "ComfyUI не задан (--seam-vfi none)")
-    comfy_input = getattr(args, "comfy_input", None)
-    if comfy_input:
-        if not os.path.isdir(comfy_input):
-            return _msg("--comfy-input directory not found: %s" % comfy_input,
-                        "папка --comfy-input не найдена: %s" % comfy_input)
-    elif not getattr(args, "comfy_url", None):
-        return _msg("--comfy-url is not set", "не задан --comfy-url")
+    if not getattr(args, "audio_only", False):
+        comfy_input = getattr(args, "comfy_input", None)
+        if comfy_input:
+            if not os.path.isdir(comfy_input):
+                return _msg("--comfy-input directory not found: %s" % comfy_input,
+                            "папка --comfy-input не найдена: %s" % comfy_input)
+        elif not getattr(args, "comfy_url", None):
+            return _msg("--comfy-url is not set", "не задан --comfy-url")
     wf = getattr(args, "user_workflow", None) or os.path.join(here, SEAM_WORKFLOWS[("crossfade", backend)])
     if not os.path.exists(wf):
         return _msg("seam VFI crossfade workflow not found", "нет воркфлоу интерполяции стыка")
@@ -7610,27 +7726,33 @@ def build_segments(clips_norm, frames, seams, keep, fps, tmp, zones):
 
 def build_xfade(clips_norm, clips_aud, fps, xfade_ms, tmp, audio_crossfade=True,
                 audio_mode="auto", audio_fade_ms=None, audio_curve="qsin",
-                audio_silence="off", bridge_report=None):
+                audio_silence="off", bridge_report=None, audio_only=False, durs_override=None):
     """Кросс-фейд по цепочке одним графом ffmpeg: видео - xfade, звук - acrossfade / dip / cut / silence_bridge."""
-    n = len(clips_norm)
+    n = len(clips_aud if audio_only else clips_norm)
     dur = xfade_ms / 1000.0
     curve = audio_curve if audio_curve in AUDIO_CURVES else "qsin"
     eff_mode = "cut" if (not audio_crossfade or audio_mode == "cut") else audio_mode
     inputs = []
-    for c in clips_norm:
-        inputs += ["-i", c]
-    durs = [ffprobe(c)["duration"] for c in clips_norm]
+    if durs_override is not None:
+        durs = list(durs_override)
+    elif audio_only:
+        durs = [ffprobe(c)["duration"] for c in clips_aud]
+    else:
+        durs = [ffprobe(c)["duration"] for c in clips_norm]
     parts = []
     cur = "0:v"
-    for i in range(1, n):
-        offset = sum(durs[:i]) - dur * i
-        nxt = "xf%d" % i
-        parts.append("[%s][%d:v]xfade=transition=fade:duration=%.3f:offset=%.3f[%s]"
-                     % (cur, i, dur, max(offset, 0.0), nxt))
-        cur = nxt
-    if n == 1:
-        parts.append("[0:v]null[vout]")
-        cur = "vout"
+    if not audio_only:
+        for c in clips_norm:
+            inputs += ["-i", c]
+        for i in range(1, n):
+            offset = sum(durs[:i]) - dur * i
+            nxt = "xf%d" % i
+            parts.append("[%s][%d:v]xfade=transition=fade:duration=%.3f:offset=%.3f[%s]"
+                         % (cur, i, dur, max(offset, 0.0), nxt))
+            cur = nxt
+        if n == 1:
+            parts.append("[0:v]null[vout]")
+            cur = "vout"
 
     if audio_silence == "bridge" and eff_mode != "cut" and n > 1:
         half = dur / 2.0
@@ -7692,6 +7814,8 @@ def build_xfade(clips_norm, clips_aud, fps, xfade_ms, tmp, audio_crossfade=True,
             if i < n - 1 and i in br_seams:
                 asegs.append(br_seams[i])
         aud_merged = concat_files(asegs, os.path.join(tmp, "xf_audio.wav"), "audio")
+        if audio_only:
+            return aud_merged
         inputs += ["-i", aud_merged]
         aud_idx = n
         parts.append("[%d:a]anull[aout]" % aud_idx)
@@ -7704,6 +7828,7 @@ def build_xfade(clips_norm, clips_aud, fps, xfade_ms, tmp, audio_crossfade=True,
         run(cmd)
         return out
 
+    aud_base = 0 if audio_only else n
     for c in clips_aud:
         inputs += ["-i", c]
     if eff_mode == "cut" and n > 1:
@@ -7714,7 +7839,7 @@ def build_xfade(clips_norm, clips_aud, fps, xfade_ms, tmp, audio_crossfade=True,
             en = max(durs[i] - (half if i < n - 1 else 0.0), st + 0.001)
             parts.append("[%d:a]atrim=start=%.6f:end=%.6f,asetpts=PTS-STARTPTS,"
                          "aresample=%d,aformat=channel_layouts=%s[a%d]"
-                         % (n + i, st, en, AUDIO_RATE, AUDIO_CHANNELS, i))
+                         % (aud_base + i, st, en, AUDIO_RATE, AUDIO_CHANNELS, i))
             achains.append("[a%d]" % i)
         parts.append("%sconcat=n=%d:v=0:a=1[aout]" % ("".join(achains), n))
         acur = "aout"
@@ -7735,7 +7860,7 @@ def build_xfade(clips_norm, clips_aud, fps, xfade_ms, tmp, audio_crossfade=True,
             f_str = ("," + ",".join(f_chain)) if f_chain else ""
             parts.append("[%d:a]atrim=start=%.6f:end=%.6f,asetpts=PTS-STARTPTS,"
                          "aresample=%d,aformat=channel_layouts=%s%s[a%d]"
-                         % (n + i, st, en, AUDIO_RATE, AUDIO_CHANNELS, f_str, i))
+                         % (aud_base + i, st, en, AUDIO_RATE, AUDIO_CHANNELS, f_str, i))
             achains.append("[a%d]" % i)
         parts.append("%sconcat=n=%d:v=0:a=1[aout]" % ("".join(achains), n))
         acur = "aout"
@@ -7751,10 +7876,10 @@ def build_xfade(clips_norm, clips_aud, fps, xfade_ms, tmp, audio_crossfade=True,
             if st_trim > 0.0 or en_trim < durs[i]:
                 parts.append("[%d:a]atrim=start=%.6f:end=%.6f,asetpts=PTS-STARTPTS,"
                              "aresample=%d,aformat=channel_layouts=%s[a%d]"
-                             % (n + i, st_trim, en_trim, AUDIO_RATE, AUDIO_CHANNELS, i))
+                             % (aud_base + i, st_trim, en_trim, AUDIO_RATE, AUDIO_CHANNELS, i))
             else:
                 parts.append("[%d:a]aresample=%d,aformat=channel_layouts=%s[a%d]"
-                             % (n + i, AUDIO_RATE, AUDIO_CHANNELS, i))
+                             % (aud_base + i, AUDIO_RATE, AUDIO_CHANNELS, i))
         acur = "a0"
         for i in range(1, n):
             nxt = "af%d" % i
@@ -7764,6 +7889,13 @@ def build_xfade(clips_norm, clips_aud, fps, xfade_ms, tmp, audio_crossfade=True,
             parts.append("[a0]anull[aout]")
             acur = "aout"
     graph = ";".join(parts)
+    if audio_only:
+        out_wav = os.path.join(tmp, "xf_audio.wav")
+        cmd = ["ffmpeg", "-y", "-v", "error"] + inputs + [
+            "-filter_complex", graph, "-map", "[%s]" % acur,
+            "-vn", "-c:a", "pcm_s16le", out_wav]
+        run(cmd)
+        return out_wav
     out = os.path.join(tmp, "xfade.mp4")
     cmd = ["ffmpeg", "-y", "-v", "error"] + inputs + [
         "-filter_complex", graph, "-map", "[%s]" % cur, "-map", "[%s]" % acur,
@@ -7959,7 +8091,8 @@ def detect_internal_seams(path, total_frames, fps, target_size=None, fit="pad",
 
 
 def _assemble_segments_and_audio(norm, auds, frames, seams, args, fps, width, height,
-                                 tmp, here, report, seam_multiplier=None, zone_frames=24, out_override=None):
+                                 tmp, here, report, seam_multiplier=None, zone_frames=24, out_override=None,
+                                 audio_only=False):
     """Общий конвейер сборки видео-зон и Audio Crossfade для join и smooth."""
     audio_cf = not getattr(args, "no_audio_crossfade", False)
     report["audio_crossfade"] = audio_cf
@@ -8014,18 +8147,19 @@ def _assemble_segments_and_audio(norm, auds, frames, seams, args, fps, width, he
 
     keep = keep_ranges(seams, frames)
     enforce_zone_budget(seams, keep)
-    risk_report = analyze_seam_and_vram_risks(
-        seams, frames, width, height, args, comfy_url=getattr(args, "comfy_url", None),
-    )
-    if risk_report.get("has_risks"):
-        report["risks"] = risk_report
-        print_seam_risks(risk_report)
+    if not audio_only:
+        risk_report = analyze_seam_and_vram_risks(
+            seams, frames, width, height, args, comfy_url=getattr(args, "comfy_url", None),
+        )
+        if risk_report.get("has_risks"):
+            report["risks"] = risk_report
+            print_seam_risks(risk_report)
 
-    has_comfy_seams = any(
-        s.get("zone") and s.get("action") in ("morph", "vfi_morph") for s in seams
-    )
-    if has_comfy_seams and getattr(args, "comfy_url", None):
-        comfy_free_memory(args.comfy_url)
+        has_comfy_seams = any(
+            s.get("zone") and s.get("action") in ("morph", "vfi_morph") for s in seams
+        )
+        if has_comfy_seams and getattr(args, "comfy_url", None):
+            comfy_free_memory(args.comfy_url)
 
     zones = {}
     seam_full = {}
@@ -8079,7 +8213,7 @@ def _assemble_segments_and_audio(norm, auds, frames, seams, args, fps, width, he
 
     for i in range(len(norm) - 1):
         z = seams[i]["zone"]
-        if not z:
+        if audio_only or not z:
             continue
         s = seams[i]
         if s["action"] == "morph":
@@ -8153,8 +8287,20 @@ def _assemble_segments_and_audio(norm, auds, frames, seams, args, fps, width, he
                               os.path.join(tmp, "zone_%02d.mp4" % i))
         zones[i] = zv
 
-    segments = build_segments(norm, frames, seams, keep, fps, tmp, zones)
-    vid = concat_files(segments, os.path.join(tmp, "video.mp4"), "video")
+    est_total_frames = sum(max(keep[i][1] - keep[i][0], 0) for i in range(len(norm)))
+    for s in seams:
+        if s.get("zone"):
+            if s.get("action") == "morph":
+                est_total_frames += int(s["zone"])
+            else:
+                est_total_frames -= int(s["zone"])
+    report["estimated_video_frames"] = int(est_total_frames)
+    report["estimated_video_duration"] = round(est_total_frames / float(fps), 4) if fps else 0.0
+    if not audio_only:
+        segments = build_segments(norm, frames, seams, keep, fps, tmp, zones)
+        vid = concat_files(segments, os.path.join(tmp, "video.mp4"), "video")
+    else:
+        vid = None
     report["seams"] = seams
 
     base = [(keep[i][0] / float(fps), keep[i][1] / float(fps)) for i in range(len(norm))]
@@ -8221,7 +8367,7 @@ def _assemble_segments_and_audio(norm, auds, frames, seams, args, fps, width, he
             _, trail_a, _ = detect_audio_edge_silence(auds[i], spans[i][0], orig_spans[i][1])
             head_b, _, _ = detect_audio_edge_silence(auds[i + 1], orig_spans[i + 1][0], spans[i + 1][1])
             if trail_a >= 0.02 or head_b >= 0.02 or (trail_a + head_b) >= 0.025:
-                use_curve = eff_curve if eff_curve in AUDIO_CURVES else "qsin"
+                use_curve = eff_curve if eff_curve in AUDIO_CURVES else ("tri" if s.get("class") == "same_plan" else "hsin")
                 des_ov = (eff_ms / 1000.0) if (eff_ms is not None and eff_ms > 0) else None
                 br_path = os.path.join(tmp, "abridge_%02d.wav" % i)
                 res_br, win_a, win_b, ta_sil, tb_sil = build_silence_bridge_audio(
@@ -8258,43 +8404,59 @@ def _assemble_segments_and_audio(norm, auds, frames, seams, args, fps, width, he
                 s["audio_detail"] = {"mode": "cut", "ms": 0, "curve": None, "source": s.get("audio_source", "auto")}
             elif s["action"] == "morph":
                 dur = s["zone"] / float(fps)
-                use_curve = eff_curve if eff_curve in AUDIO_CURVES else ("tri" if s.get("class") == "same_plan" else "qsin")
+                use_curve = eff_curve if eff_curve in AUDIO_CURVES else ("tri" if s.get("class") == "same_plan" else "hsin")
                 if eff_mode == "dip":
                     s["audio"] = "dip_fade"
                     s["audio_detail"] = {"mode": "dip", "ms": eff_ms or int(round(dur * 1000)), "curve": use_curve, "source": s.get("audio_source", "auto")}
                 elif eff_mode == "morph_ambient":
                     s["audio"] = "morph_ambient"
                     s["audio_detail"] = {"mode": "morph_ambient", "ms": int(round(dur * 1000)), "curve": use_curve, "source": s.get("audio_source", "auto")}
-                elif eff_mode == "morph_stretch" or (dur > MORPH_MICRO_AUDIO_MAX_S):
-                    avail_a = orig_spans[i][1] - orig_spans[i][0]
-                    avail_b = orig_spans[i + 1][1] - orig_spans[i + 1][0]
-                    chosen_ma = "stretch" if eff_mode == "morph_stretch" else morph_audio_opt
-                    if chosen_ma == "auto":
-                        chosen_ma = detect_morph_audio_mode(
-                            auds[i], orig_spans[i][1],
-                            auds[i + 1], orig_spans[i + 1][0],
-                            dur, avail_a, avail_b,
-                        )
-                    if chosen_ma == "stretch":
-                        win_a = min(max(dur, 0.55), avail_a * 0.42)
-                        win_b = min(max(dur, 0.55), avail_b * 0.42)
-                        ov_est = min(MAX_AUDIO_OVERLAP_S, max(0.08, dur * 0.45))
-                        half_est = (dur + ov_est) / 2.0
-                        if (win_a >= 0.20 and win_b >= 0.20
-                                and (win_a / (win_a + half_est)) >= 0.26
-                                and (win_b / (win_b + half_est)) >= 0.26):
-                            spans[i][1] -= win_a
-                            spans[i + 1][0] += win_b
-                            morph_stretch[i] = (win_a, win_b, orig_spans[i][1], orig_spans[i + 1][0], use_curve)
-                            s["audio"] = "morph_stretch"
-                        else:
-                            s["audio"] = "morph_ambient"
-                    else:
-                        s["audio"] = "morph_ambient"
-                    s["audio_detail"] = {"mode": s["audio"], "ms": int(round(dur * 1000)), "curve": use_curve, "source": s.get("audio_source", "auto")}
                 else:
-                    s["audio"] = "morph_crossfade"
-                    s["audio_detail"] = {"mode": "crossfade", "ms": int(round(dur * 1000)), "curve": use_curve, "source": s.get("audio_source", "auto")}
+                    rem_a = spans[i][1] - spans[i][0]
+                    rem_b = spans[i + 1][1] - spans[i + 1][0]
+                    orig_a = orig_spans[i][1] - orig_spans[i][0]
+                    orig_b = orig_spans[i + 1][1] - orig_spans[i + 1][0]
+                    # Для роликов >= 2.2 с даже короткий морф в режиме auto пускаем вперёд через мягкий stretch (r >= 0.78),
+                    # чтобы полностью исключить areverse-эхо и lowpass-гул
+                    try_forward_stretch = (
+                        eff_mode == "morph_stretch"
+                        or (dur > MORPH_MICRO_AUDIO_MAX_S)
+                        or (morph_audio_opt in ("auto", "stretch") and rem_a >= 2.2 and rem_b >= 2.2 and dur >= 0.035)
+                    )
+                    if try_forward_stretch:
+                        chosen_ma = "stretch" if eff_mode == "morph_stretch" else morph_audio_opt
+                        if chosen_ma == "auto":
+                            chosen_ma = detect_morph_audio_mode(
+                                auds[i], spans[i][1],
+                                auds[i + 1], spans[i + 1][0],
+                                dur, rem_a, rem_b,
+                            )
+                        if chosen_ma == "stretch":
+                            cap_a, cap_b, r_target, r_min, max_ov = _clip_audio_seam_budget(
+                                rem_a, rem_b, dur_zone=dur, orig_a=orig_a, orig_b=orig_b,
+                            )
+                            ov_est = min(max_ov, max(0.06, dur * 0.40))
+                            half_est = (dur + ov_est) / 2.0
+                            need_win = half_est * (r_target / max(1.0 - r_target, 0.05))
+                            win_a = min(cap_a, max(dur, 0.45, need_win))
+                            win_b = min(cap_b, max(dur, 0.45, need_win))
+                            ov_est = min(ov_est, max(0.06, min(win_a, win_b) * 0.35))
+                            half_est = (dur + ov_est) / 2.0
+                            r_a_est = win_a / (win_a + half_est + 0.008)
+                            r_b_est = win_b / (win_b + half_est + 0.008)
+                            if win_a >= 0.20 and win_b >= 0.20 and r_a_est >= r_min and r_b_est >= r_min:
+                                spans[i][1] -= win_a
+                                spans[i + 1][0] += win_b
+                                morph_stretch[i] = (win_a, win_b, orig_spans[i][1], orig_spans[i + 1][0], use_curve, ov_est)
+                                s["audio"] = "morph_stretch"
+                            else:
+                                s["audio"] = "morph_ambient" if dur > MORPH_MICRO_AUDIO_MAX_S else "morph_crossfade"
+                        else:
+                            s["audio"] = "morph_ambient" if dur > MORPH_MICRO_AUDIO_MAX_S else "morph_crossfade"
+                        s["audio_detail"] = {"mode": s["audio"], "ms": int(round(dur * 1000)), "curve": use_curve, "source": s.get("audio_source", "auto")}
+                    else:
+                        s["audio"] = "morph_crossfade"
+                        s["audio_detail"] = {"mode": "crossfade", "ms": int(round(dur * 1000)), "curve": use_curve, "source": s.get("audio_source", "auto")}
             else:
                 use_curve = eff_curve if eff_curve in AUDIO_CURVES else ("tri" if s.get("class") == "same_plan" else "qsin")
                 seam_fade_curve[i] = use_curve
@@ -8417,10 +8579,10 @@ def _assemble_segments_and_audio(norm, auds, frames, seams, args, fps, width, he
                     seams[i]["audio"] = "hard_cut"
             elif seams[i]["action"] == "morph":
                 if i in morph_stretch:
-                    win_a, win_b, seg_a_end, seg_b_start, m_curve = morph_stretch[i]
+                    win_a, win_b, seg_a_end, seg_b_start, m_curve, m_ov = morph_stretch[i]
                     build_morph_stretch_audio(
                         auds[i], seg_a_end, auds[i + 1], seg_b_start,
-                        win_a, win_b, dur, zone_audio, curve=m_curve,
+                        win_a, win_b, dur, zone_audio, curve=m_curve, ov_override=m_ov,
                     )
                     seams[i]["audio"] = "morph_stretch"
                 elif seams[i].get("audio") == "morph_ambient" or dur > MORPH_MICRO_AUDIO_MAX_S:
@@ -8438,7 +8600,7 @@ def _assemble_segments_and_audio(norm, auds, frames, seams, args, fps, width, he
                 else:
                     build_morph_bridge_audio(auds, base, i, z, fps, zone_audio)
                     seams[i]["audio"] = "morph_crossfade"
-            elif seams[i]["action"] == "vfi_morph" and ffprobe(seam_full[i]).get("has_audio"):
+            elif seams[i]["action"] == "vfi_morph" and i in seam_full and ffprobe(seam_full[i]).get("has_audio"):
                 off = zone_off.get(i, keep[i][1] - z)
                 run(["ffmpeg", "-y", "-v", "error",
                      "-ss", "%.6f" % max(off / float(fps), 0.0),
@@ -8467,6 +8629,8 @@ def _assemble_segments_and_audio(norm, auds, frames, seams, args, fps, width, he
     aud = concat_files(asegs, os.path.join(tmp, "audio.wav"), "audio")
     target_out = os.path.abspath(out_override or args.out)
     ensure_parent_dir(target_out)
+    if audio_only:
+        return export_audio_only(aud, target_out)
     return mux(vid, aud, target_out)
 
 
@@ -8640,7 +8804,11 @@ def join(args):
     check_ffmpeg_tools()
     here = os.path.dirname(os.path.abspath(__file__))
     lang = getattr(args, "lang_resolved", "en")
-    paths = collect_clips(args.input_dir, args.input, args.pattern)
+    if _is_audio_output_path(getattr(args, "out", None)) and not getattr(args, "audio_only", False):
+        args.audio_only = True
+        args._audio_only_auto = True
+    audio_only = bool(getattr(args, "audio_only", False))
+    paths = collect_clips(args.input_dir, args.input, args.pattern, allow_audio=audio_only)
     # результат не должен попасть во входные ролики: иначе при следующем прогоне
     # он соберётся в цепочку сам (и поставит лишний стык)
     if getattr(args, "out", None):
@@ -8658,12 +8826,21 @@ def join(args):
     infos = []
     for p in paths:
         info = ffprobe(p)
-        info["frames"] = count_frames(p)
-        if info.get("fps"):
-            info["duration"] = info["frames"] / info["fps"]
+        if info.get("has_video"):
+            info["frames"] = count_frames(p)
+            if info.get("fps"):
+                info["duration"] = info["frames"] / info["fps"]
+        else:
+            info["frames"] = 0
         infos.append(info)
     if not infos:
         raise SystemExit(_msg("no clips to join", "нечего собирать"))
+
+    any_video = any(i.get("has_video") for i in infos)
+    if not any_video and not audio_only:
+        audio_only = True
+        args.audio_only = True
+        args._audio_only_auto = True
 
     is_manual_req = (
         getattr(args, "mode", "auto") == "manual"
@@ -8684,19 +8861,42 @@ def join(args):
         chosen_o, _ = _prompt_output_path_or_dir(None, lang=lang, is_dir=False)
         if chosen_o:
             args.out = chosen_o
-    args.out = resolve_single_output_path(paths, args, default_name="joined.mp4")
+    if _is_audio_output_path(getattr(args, "out", None)) and not audio_only:
+        audio_only = True
+        args.audio_only = True
+        args._audio_only_auto = True
+    args.out = resolve_single_output_path(
+        paths, args, default_name=("joined_audio.m4a" if audio_only else "joined.mp4")
+    )
+    if _is_audio_output_path(args.out) and not audio_only:
+        audio_only = True
+        args.audio_only = True
+        args._audio_only_auto = True
     confirm_overwrite(args.out, overwrite=getattr(args, "overwrite", False))
 
-    width, height, fps = prompt_target_format(
-        infos, args, here, lang=lang,
-        force_dialog=is_dialog,
-        force_auto=bool(getattr(args, "auto", False)),
-    )
-    if is_dialog:
-        prompt_join_seam_dialog(args, here, lang=lang)
-        prompt_join_audio_dialog(
-            args, lang=lang, has_morph=(getattr(args, "seam_vfi", "none") != "none"),
+    if audio_only:
+        why_tag = _msg("by output extension", "по расширению вывода") if getattr(args, "_audio_only_auto", False) else "--audio-only"
+        print(_msg(
+            "Audio-only mode (%s -> %s): calculating timeline & seams, skipping video rendering.",
+            "Режим только аудио (%s -> %s): расчёт таймлайна и стыков без рендера видео.",
+        ) % (why_tag, os.path.basename(args.out)))
+
+    if any_video:
+        width, height, fps = prompt_target_format(
+            infos, args, here, lang=lang,
+            force_dialog=is_dialog,
+            force_auto=bool(getattr(args, "auto", False)),
         )
+        if is_dialog:
+            prompt_join_seam_dialog(args, here, lang=lang)
+            prompt_join_audio_dialog(
+                args, lang=lang, has_morph=(getattr(args, "seam_vfi", "none") != "none"),
+            )
+    else:
+        width, height, fps = 0, 0, 100.0
+        if is_dialog:
+            prompt_join_audio_dialog(args, lang=lang, has_morph=False)
+
     upscale_mode = getattr(args, "upscale", "cpu")
     if upscale_mode == "seedvr2":
         any_needs_upscale = any(
@@ -8712,12 +8912,13 @@ def join(args):
         any_needs_upscale = False
     single_smooth = (len(infos) == 1 and bool(getattr(args, "_single_smooth", False)))
     any_needs_interp = any((i.get("fps") or fps) < fps - 0.01 for i in infos)
-    ensure_comfy_ready_or_prompt_cpu(
-        args,
-        needs_upscale=any_needs_upscale,
-        has_seams=(len(infos) >= 2 or single_smooth),
-        needs_interp=any_needs_interp,
-    )
+    if not audio_only:
+        ensure_comfy_ready_or_prompt_cpu(
+            args,
+            needs_upscale=any_needs_upscale,
+            has_seams=(len(infos) >= 2 or single_smooth),
+            needs_interp=any_needs_interp,
+        )
     upscale_mode = getattr(args, "upscale", "cpu")
     crop_anchor = getattr(args, "crop_anchor", "center")
     sizes = sorted(set((i.get("width"), i.get("height")) for i in infos))
@@ -8783,10 +8984,53 @@ def join(args):
               "vfi_backend": args.seam_vfi, "clips": [], "seams": []}
     cache_dir = resolve_cache_dir(args)
     try:
+        if audio_only:
+            report["audio_only"] = True
+            report["audio_only_auto"] = bool(getattr(args, "_audio_only_auto", False))
         # --- нормализация (в т.ч. приведение fps)
-        norm, auds, frames = [], [], []
+        norm, auds, frames, clip_src_meta = [], [], [], []
         for i, info in enumerate(infos):
             src_fps = info.get("fps") or fps
+            if audio_only:
+                duration = info.get("duration") or 0.0
+                src_range = None
+                if info.get("has_video") and not args.no_trim_black and src_fps > 0:
+                    s0, e0 = black_trim_range(info["path"], info.get("width") or width,
+                                              info.get("height") or height, args.black_thresh,
+                                              frames=info.get("frames"))
+                    if (s0, e0) != (0, info["frames"]):
+                        src_range = (s0, e0)
+                        duration = (e0 - s0) / src_fps
+                        print(_msg(
+                            "  %s: black padding - trimmed %d frames at start, %d at end",
+                            "  %s: чёрный padding - обрезано %d кадров в начале и %d в конце",
+                        ) % (info["name"], s0, info["frames"] - e0))
+                expected = max(1, int(round(duration * fps))) if duration > 0 else max(1, info.get("frames") or 1)
+                na = os.path.join(tmp, "aud_%02d.wav" % i)
+                if not info.get("has_audio"):
+                    print(_msg(
+                        "  %s: no audio stream - inserting silence",
+                        "  %s: звуковой дорожки нет - на этом месте будет тишина",
+                    ) % info["name"])
+                if src_range:
+                    na_full = os.path.join(tmp, "audfull_%02d.wav" % i)
+                    extract_audio(info["path"], na_full, info.get("duration"))
+                    trim_audio(na_full, na, src_range[0] / src_fps, duration)
+                else:
+                    extract_audio(info["path"], na, duration if duration > 0 else info.get("duration"))
+                norm.append(info["path"])
+                auds.append(na)
+                frames.append(expected)
+                clip_src_meta.append((src_fps, src_range, info.get("frames") or expected))
+                report["clips"].append({"name": info["name"], "src_frames": info["frames"],
+                                        "norm_frames": expected, "fps": fps,
+                                        "src_size": [info.get("width"), info.get("height")],
+                                        "src_fps": info.get("fps"), "has_audio": info["has_audio"],
+                                        "black_trim": list(src_range) if src_range else None,
+                                        "fit": "skipped_audio_only", "upscale": None,
+                                        "fps_conv": {"src_fps": src_fps, "target_fps": fps,
+                                                     "method": "audio_only", "expected_frames": expected}})
+                continue
             duration = info.get("duration") or 0.0
             src_range = None
             if not args.no_trim_black and src_fps > 0:
@@ -9109,23 +9353,59 @@ def join(args):
         seams = []
         norm_target = (width, height)
         for i in range(len(norm) - 1):
-            wa = max(1, min(args.seam_search, frames[i]))
-            wb = max(1, min(args.seam_search, frames[i + 1]))
-            res = seam_search(norm[i], frames[i] - wa, wa,
-                              norm[i + 1], 0, wb, args.match_db,
-                              target_size=norm_target, fit=clip_fit, crop_anchor=crop_anchor)
-            # граничные кадры для метрик: если общий кадр найден со сдвигом -
-            # берём именно его, иначе - последний кадр A и первый кадр B
-            idx_a = res["a_index"] if res["matched"] else frames[i] - 1
-            idx_b = res["b_index"] if res["matched"] else 0
-            met = seam_metrics(norm[i], idx_a, norm[i + 1], idx_b,
-                               target_size=norm_target, fit=clip_fit, crop_anchor=crop_anchor)
+            if audio_only and not (infos[i].get("has_video") and infos[i + 1].get("has_video")):
+                seams.append({"index": i, "from": infos[i]["name"], "to": infos[i + 1]["name"],
+                              "psnr_db": None, "mae": None, "matched": False, "shifted": False,
+                              "a_index": frames[i] - 1, "b_index": 0,
+                              "ssim": None, "zncc": None, "dluma": None,
+                              "shift_dx": 0, "shift_dy": 0, "intra_mae": None,
+                              "intra_ssim": None, "jump_ratio": None, "ssim_drop": None,
+                              "zone": 0, "action": "hard_cut", "class": "different"})
+                continue
+            if audio_only and clip_src_meta:
+                src_fps_a, rng_a, nf_src_a = clip_src_meta[i]
+                src_fps_b, rng_b, nf_src_b = clip_src_meta[i + 1]
+                a0_src, a1_src = rng_a if rng_a else (0, nf_src_a)
+                b0_src, b1_src = rng_b if rng_b else (0, nf_src_b)
+                wa_src = max(1, min(args.seam_search, max(1, a1_src - a0_src)))
+                wb_src = max(1, min(args.seam_search, max(1, b1_src - b0_src)))
+                fit_m = getattr(args, "fit", "pad")
+                anc_m = getattr(args, "crop_anchor", "center")
+                res = seam_search(norm[i], max(a0_src, a1_src - wa_src), wa_src,
+                                  norm[i + 1], b0_src, wb_src, args.match_db,
+                                  target_size=norm_target, fit=fit_m, crop_anchor=anc_m)
+                idx_a = res["a_index"] if res["matched"] else max(a0_src, a1_src - 1)
+                idx_b = res["b_index"] if res["matched"] else b0_src
+                met = seam_metrics(norm[i], idx_a, norm[i + 1], idx_b,
+                                   target_size=norm_target, fit=fit_m, crop_anchor=anc_m)
+                if res["matched"] and res["shifted"]:
+                    a_trim_src = max(0, (a1_src - 1) - res["a_index"])
+                    b_trim_src = max(0, res["b_index"] - b0_src)
+                    mapped_a = max(0, frames[i] - 1 - int(round(a_trim_src * fps / max(src_fps_a, 1e-3))))
+                    mapped_b = min(max(frames[i + 1] - 1, 0), int(round(b_trim_src * fps / max(src_fps_b, 1e-3))))
+                else:
+                    mapped_a = frames[i] - 1
+                    mapped_b = 0
+                a_rep_idx, b_rep_idx = mapped_a, mapped_b
+            else:
+                wa = max(1, min(args.seam_search, frames[i]))
+                wb = max(1, min(args.seam_search, frames[i + 1]))
+                res = seam_search(norm[i], frames[i] - wa, wa,
+                                  norm[i + 1], 0, wb, args.match_db,
+                                  target_size=norm_target, fit=clip_fit, crop_anchor=crop_anchor)
+                # граничные кадры для метрик: если общий кадр найден со сдвигом -
+                # берём именно его, иначе - последний кадр A и первый кадр B
+                idx_a = res["a_index"] if res["matched"] else frames[i] - 1
+                idx_b = res["b_index"] if res["matched"] else 0
+                met = seam_metrics(norm[i], idx_a, norm[i + 1], idx_b,
+                                   target_size=norm_target, fit=clip_fit, crop_anchor=crop_anchor)
+                a_rep_idx, b_rep_idx = res["a_index"], res["b_index"]
             seams.append({"index": i, "from": infos[i]["name"],
                           "to": infos[i + 1]["name"],
                           "psnr_db": (float(res["psnr_db"]) if res["psnr_db"] is not None else None),
                           "mae": (float(res["mae"]) if res["mae"] is not None else None),
                           "matched": bool(res["matched"]), "shifted": bool(res["shifted"]),
-                          "a_index": res["a_index"], "b_index": res["b_index"],
+                          "a_index": a_rep_idx, "b_index": b_rep_idx,
                           "ssim": met["ssim"], "zncc": met["zncc"],
                           "dluma": met["dluma"],
                           "shift_dx": met["shift_dx"], "shift_dy": met["shift_dy"],
@@ -9140,7 +9420,11 @@ def join(args):
         if len(norm) == 1:
             ensure_parent_dir(args.out)
             final = os.path.abspath(args.out)
-            if single_smooth and single_smooth_ready:
+            if audio_only:
+                report["estimated_video_frames"] = int(frames[0])
+                report["estimated_video_duration"] = round(frames[0] / float(fps), 4) if fps else 0.0
+                final = export_audio_only(auds[0], final)
+            elif single_smooth and single_smooth_ready:
                 shutil.copyfile(single_smooth_ready, final)
             else:
                 final = mux(norm[0], auds[0], final)
@@ -9149,6 +9433,7 @@ def join(args):
         elif args.mode == "xfade" and not getattr(args, "interactive", False):
             xf_sil_mode = getattr(args, "audio_silence", "off") or "off"
             xf_br_rep = {}
+            xf_durs = [ffprobe(a)["duration"] for a in auds] if audio_only else None
             tmpout = build_xfade(
                 norm, auds, fps, args.xfade_ms, tmp,
                 audio_crossfade=audio_cf,
@@ -9157,10 +9442,18 @@ def join(args):
                 audio_curve=getattr(args, "audio_curve", "qsin"),
                 audio_silence=xf_sil_mode,
                 bridge_report=xf_br_rep,
+                audio_only=audio_only,
+                durs_override=xf_durs,
             )
             ensure_parent_dir(args.out)
             final = os.path.abspath(args.out)
-            shutil.copyfile(tmpout, final)
+            if audio_only:
+                est_xf_dur = max(0.0, sum(xf_durs or []) - (args.xfade_ms / 1000.0) * max(0, len(norm) - 1))
+                report["estimated_video_frames"] = int(round(est_xf_dur * fps)) if any_video else 0
+                report["estimated_video_duration"] = round(est_xf_dur, 4)
+                final = export_audio_only(tmpout, final)
+            else:
+                shutil.copyfile(tmpout, final)
             report["audio"] = {
                 "mode": getattr(args, "audio_mode", "auto") or "auto",
                 "fade_ms": getattr(args, "audio_fade_ms", None),
@@ -9183,9 +9476,10 @@ def join(args):
             final = _assemble_segments_and_audio(
                 norm, auds, frames, seams, args, fps, width, height, tmp, here, report,
                 seam_multiplier=seam_multiplier, zone_frames=zone_frames,
+                audio_only=audio_only,
             )
         out_info = ffprobe(final)
-        out_info["frames"] = count_frames(final)
+        out_info["frames"] = count_frames(final) if out_info.get("has_video") else 0
         report["output"] = out_info
         rep_path = resolve_report_path(args.report, out_path=final)
         if rep_path:
@@ -9194,11 +9488,24 @@ def join(args):
                 json.dump(report, f, ensure_ascii=False, indent=2, default=json_safe)
             print(_msg("report: %s" % rep_path, "отчёт: %s" % rep_path))
         print(_msg("done: %s" % final, "готово: %s" % final))
-        print(_msg(
-            "  %sx%s, %.3f fps, %d frames, %.2f s",
-            "  %sx%s, %.3f fps, %d кадров, %.2f с",
-        ) % (out_info.get("width"), out_info.get("height"), out_info.get("fps", 0),
-             out_info["frames"], out_info.get("duration", 0)))
+        if audio_only:
+            est_f = report.get("estimated_video_frames", 0)
+            est_note = (
+                _msg(" (video timeline: %d frames @ %.3f fps)" % (est_f, fps),
+                     " (видео-таймлайн: %d кадров @ %.3f fps)" % (est_f, fps))
+                if any_video and est_f else ""
+            )
+            print(_msg(
+                "  audio only: %s, %d Hz, %d ch, %.2f s%s",
+                "  только аудио: %s, %d Гц, %d кан., %.2f с%s",
+            ) % (out_info.get("audio_codec") or "audio", out_info.get("sample_rate") or AUDIO_RATE,
+                 out_info.get("channels") or 2, out_info.get("duration", 0), est_note))
+        else:
+            print(_msg(
+                "  %sx%s, %.3f fps, %d frames, %.2f s",
+                "  %sx%s, %.3f fps, %d кадров, %.2f с",
+            ) % (out_info.get("width"), out_info.get("height"), out_info.get("fps", 0),
+                 out_info["frames"], out_info.get("duration", 0)))
         for c in report["clips"]:
             fc = c.get("fps_conv") or {}
             if fc.get("method") not in (None, "keep"):
@@ -9919,10 +10226,13 @@ def _prompt_no_mode_action_dialog(raw_argv, lang="en"):
     pre.add_argument("--input-dir", default="clips")
     pre.add_argument("--input", nargs="+", default=None)
     pre.add_argument("--pattern", default=None)
+    pre.add_argument("--out", default=None)
+    pre.add_argument("--audio-only", action="store_true")
     ns, _ = pre.parse_known_args(raw_argv)
 
     inp_files = [ns.input] if isinstance(ns.input, str) else ns.input
-    paths = collect_clips(ns.input_dir, inp_files, ns.pattern)
+    allow_aud = bool(ns.audio_only or _is_audio_output_path(ns.out))
+    paths = collect_clips(ns.input_dir, inp_files, ns.pattern, allow_audio=allow_aud)
     has_mode_flags = any(
         a in ("--auto", "--dialog", "--manual", "-i", "--interactive")
         or a == "--mode" or a.startswith("--mode=")
@@ -9997,13 +10307,16 @@ def _prompt_no_mode_action_dialog(raw_argv, lang="en"):
               "  6) upscale       - изменить разрешение каждого ролика (FPS сохраняется)"))
     print(_tr(lang, "  7) fps           - Change FPS of each clip (keeps each clip's resolution)",
               "  7) fps           - изменить FPS каждого ролика (разрешение сохраняется)"))
+    print(_tr(lang, "  8) join audio    - Join clips keeping audio track only (--audio-only)",
+              "  8) join audio    - склеить только аудио-дорожку (расчёт стыков без рендера видео)"))
 
     picked_cmd = None
     extra_flag = None
+    extra_flags = []
     while True:
         try:
-            raw = input(_tr(lang, "Choose action [1..7 or command, Enter=1]: ",
-                             "Выберите действие [1..7 или команду, Enter=1]: ")).strip().lower()
+            raw = input(_tr(lang, "Choose action [1..8 or command, Enter=1]: ",
+                             "Выберите действие [1..8 или команду, Enter=1]: ")).strip().lower()
         except EOFError:
             print(_tr(lang, "  (EOF: defaulting to join --auto)", "  (EOF: по умолчанию join --auto)"))
             picked_cmd, extra_flag = "join", "--auto"
@@ -10024,11 +10337,20 @@ def _prompt_no_mode_action_dialog(raw_argv, lang="en"):
             picked_cmd, extra_flag = "upscale", "--dialog"; break
         if raw in ("7", "fps"):
             picked_cmd, extra_flag = "fps", "--dialog"; break
-        print(_tr(lang, "  Enter 1..7 or command name.", "  Введите 1..7 или имя команды."))
+        if raw in ("8", "audio", "join_audio", "join audio", "audio-only"):
+            picked_cmd = "join"
+            extra_flag = "--dialog"
+            if "--audio-only" not in raw_argv:
+                extra_flags.append("--audio-only")
+            break
+        print(_tr(lang, "  Enter 1..8 or command name.", "  Введите 1..8 или имя команды."))
 
     out_argv = [picked_cmd] + list(raw_argv)
     if extra_flag and not has_mode_flags:
         out_argv.append(extra_flag)
+    for ef in extra_flags:
+        if ef not in out_argv:
+            out_argv.append(ef)
     return picked_cmd, out_argv
 
 
@@ -10417,6 +10739,9 @@ def main(argv=None):
     pj.add_argument("--xfade-ms", type=int, default=120,
                     help=T("Crossfade duration in ms for --mode xfade (default: 120)",
                            "Длина кросс-фейда в мс для --mode xfade (по умолч. 120)"))
+    pj.add_argument("--audio-only", action="store_true",
+                    help=T("Calculate timeline & seams but skip video rendering and output audio only (auto-enabled for audio --out like .m4a/.wav/.mp3)",
+                           "Рассчитать таймлайн и стыки без рендера видео, вывести только аудио (автоматически для .m4a/.wav/.mp3 в --out)"))
     pj.set_defaults(func=join)
 
     pa = sub.add_parser(
@@ -10466,13 +10791,24 @@ def main(argv=None):
         ))
         return 0
     else:
+        out_cli = None
+        for idx_a, tok_a in enumerate(argv):
+            if tok_a == "--out" and idx_a + 1 < len(argv):
+                out_cli = argv[idx_a + 1]
+            elif tok_a.startswith("--out="):
+                out_cli = tok_a.split("=", 1)[1]
+        has_audio_out_cli = _is_audio_output_path(out_cli)
+        has_audio_only_cli = ("--audio-only" in argv)
         has_force_join = (
             any(a in ("-y", "--overwrite", "--auto") for a in argv)
             and any(a == "--out" or a.startswith("--out=") for a in argv)
         )
-        if has_force_join:
+        if has_force_join or has_audio_out_cli or has_audio_only_cli:
             args = pj.parse_args(argv)
             args.cmd = "join"
+            if has_audio_out_cli and not getattr(args, "audio_only", False):
+                args.audio_only = True
+                args._audio_only_auto = True
         else:
             picked_cmd, new_argv = _prompt_no_mode_action_dialog(argv, lang=lang)
             argv = new_argv
@@ -10481,6 +10817,9 @@ def main(argv=None):
 
     args.lang_resolved = lang
     set_runtime_lang(lang)
+    if args.cmd == "join" and _is_audio_output_path(getattr(args, "out", None)) and not getattr(args, "audio_only", False):
+        args.audio_only = True
+        args._audio_only_auto = True
 
     # Взаимоисключение --auto и диалоговых флагов
     if getattr(args, "auto", False) and (
@@ -10578,7 +10917,8 @@ def main(argv=None):
                     "не найден воркфлоу: %s" % args.workflow,
                 ))
 
-    if args.cmd in ("join", "upscale") and getattr(args, "upscale", "cpu") == "seedvr2":
+    is_audio_only_cmd = (args.cmd == "join" and bool(getattr(args, "audio_only", False)))
+    if not is_audio_only_cmd and args.cmd in ("join", "upscale") and getattr(args, "upscale", "cpu") == "seedvr2":
         if not getattr(args, "upscale_workflow", None):
             args.upscale_workflow = os.path.join(here, "seedvr2_upscale_offload_api.json")
         if not os.path.exists(args.upscale_workflow):
@@ -10587,7 +10927,7 @@ def main(argv=None):
                 "не найден воркфлоу: %s" % args.upscale_workflow,
             ))
 
-    if args.cmd in ("join", "upscale") and getattr(args, "fit", "pad") == "outpaint":
+    if not is_audio_only_cmd and args.cmd in ("join", "upscale") and getattr(args, "fit", "pad") == "outpaint":
         if not getattr(args, "outpaint_workflow", None):
             off_wf = os.path.join(here, "propainter_outpaint_offload_api.json")
             args.outpaint_workflow = off_wf if os.path.exists(off_wf) else os.path.join(here, "fit_outpaint_api.json")
@@ -10597,7 +10937,7 @@ def main(argv=None):
                 "не найден воркфлоу: %s" % args.outpaint_workflow,
             ))
 
-    if args.cmd in ("join", "fps") and getattr(args, "interp", "dup") in ("rife", "film"):
+    if not is_audio_only_cmd and args.cmd in ("join", "fps") and getattr(args, "interp", "dup") in ("rife", "film"):
         if not getattr(args, "fps_workflow", None):
             args.fps_workflow = os.path.join(
                 here, "film_fps_api.json" if args.interp == "film" else "rife_fps_api.json"
