@@ -4434,3 +4434,112 @@ def test_audio_only_mode_and_auto_out_extension(tmp_path):
     assert r5.returncode == 0, r5.stderr + r5.stdout
     info5 = jc.ffprobe(out_mp3)
     assert not info5["has_video"] and info5["has_audio"] and info5["duration"] > 2.5
+
+
+def test_anchored_atempo_no_zero_dropout_and_pure_audio_auto(tmp_path):
+    import math, struct, wave
+    wav_a = str(tmp_path / "tone_a.wav")
+    wav_b = str(tmp_path / "tone_b.wav")
+    jc.run([
+        "ffmpeg", "-y", "-v", "error", "-f", "lavfi",
+        "-i", "sine=frequency=220:sample_rate=48000:duration=10.0",
+        "-ac", "2", "-c:a", "pcm_s16le", wav_a,
+    ])
+    jc.run([
+        "ffmpeg", "-y", "-v", "error", "-f", "lavfi",
+        "-i", "sine=frequency=330:sample_rate=48000:duration=10.0",
+        "-ac", "2", "-c:a", "pcm_s16le", wav_b,
+    ])
+
+    def _read_mono(p):
+        with wave.open(p, "rb") as w:
+            n = w.getnframes(); ch = w.getnchannels(); sr = w.getframerate()
+            raw = w.readframes(n)
+        vals = struct.unpack("<" + "h" * (n * ch), raw)
+        return sr, [sum(vals[i * ch:(i + 1) * ch]) / (ch * 32768.0) for i in range(n)]
+
+    _, sa = _read_mono(wav_a)
+    _, sb = _read_mono(wav_b)
+
+    def _check_continuity_and_no_dropout(out_wav, start_a_s, end_b_s):
+        sr, sig = _read_mono(out_wav)
+        ia = int(round(start_a_s * sr))
+        ib = int(round(end_b_s * sr)) - 1
+        assert abs(sig[0] - sa[ia]) < 0.002, f"entry mismatch in {out_wav}: {sig[0]} vs {sa[ia]}"
+        assert abs(sig[-1] - sb[ib]) < 0.002, f"exit mismatch in {out_wav}: {sig[-1]} vs {sb[ib]}"
+        zr = max_zr = 0
+        for x in sig:
+            if abs(x) < 1e-4:
+                zr += 1
+                max_zr = max(max_zr, zr)
+            else:
+                zr = 0
+        assert max_zr < 48, f"apad zero dropout run ({max_zr} samples) in {out_wav}"
+        rms_10ms = [
+            math.sqrt(sum(v * v for v in sig[k:k + 480]) / 480.0)
+            for k in range(0, len(sig) - 480, 240)
+        ]
+        base_rms = math.sqrt(sum(v * v for v in sa[:4800]) / 4800.0)
+        assert min(rms_10ms) > 0.45 * base_rms, f"amplitude dip {min(rms_10ms):.4f} vs base {base_rms:.4f} in {out_wav}"
+
+    ms_out = str(tmp_path / "ms.wav")
+    jc.build_morph_stretch_audio(wav_a, 10.0, wav_b, 0.0, 1.5, 1.5, 0.8, ms_out)
+    _check_continuity_and_no_dropout(ms_out, 8.5, 1.5)
+
+    cp_out = str(tmp_path / "cp.wav")
+    _, wa_cp, wb_cp, _ = jc.build_compensated_crossfade_audio(
+        wav_a, 10.0, wav_b, 0.0, 0.30, cp_out, avail_a=10.0, avail_b=10.0,
+    )
+    assert wa_cp <= 1.85 and wb_cp <= 1.85
+    _check_continuity_and_no_dropout(cp_out, 10.0 - wa_cp, wb_cp)
+
+    fade_a = str(tmp_path / "fade_a.wav")
+    fade_b = str(tmp_path / "fade_b.wav")
+    jc.run([
+        "ffmpeg", "-y", "-v", "error", "-i", wav_a,
+        "-af", "afade=t=out:st=9.1:d=0.9:curve=qsin", "-c:a", "pcm_s16le", fade_a,
+    ])
+    jc.run([
+        "ffmpeg", "-y", "-v", "error", "-i", wav_b,
+        "-af", "afade=t=in:st=0.0:d=0.6:curve=qsin", "-c:a", "pcm_s16le", fade_b,
+    ])
+    _, tb_a, _ = jc.detect_audio_edge_silence(fade_a, 0.0, 10.0)
+    hb_b, _, _ = jc.detect_audio_edge_silence(fade_b, 0.0, 10.0)
+    br_out = str(tmp_path / "br.wav")
+    _, wa_br, wb_br, trim_a_br, trim_b_br = jc.build_silence_bridge_audio(
+        fade_a, 10.0, fade_b, 0.0, 0.0, br_out,
+        trail_a=tb_a, head_b=hb_b, avail_a=10.0, avail_b=10.0, desired_ov=0.25,
+    )
+    assert 0.5 <= wa_br <= 2.201 and 0.5 <= wb_br <= 2.201
+    assert trim_a_br + trim_b_br > 0.1
+    _, br_sig = _read_mono(br_out)
+    zr = max_zr = 0
+    for x in br_sig:
+        if abs(x) < 1e-4:
+            zr += 1; max_zr = max(max_zr, zr)
+        else:
+            zr = 0
+    assert max_zr < 48, f"apad zero dropout in bridge output ({max_zr} samples)"
+
+    m4a_a = str(tmp_path / "uneven_a.m4a")
+    m4a_b = str(tmp_path / "uneven_b.m4a")
+    jc.run([
+        "ffmpeg", "-y", "-v", "error", "-f", "lavfi",
+        "-i", "sine=frequency=220:sample_rate=48000:duration=2.514",
+        "-ac", "2", "-c:a", "aac", "-b:a", "192k", m4a_a,
+    ])
+    jc.run([
+        "ffmpeg", "-y", "-v", "error", "-f", "lavfi",
+        "-i", "sine=frequency=330:sample_rate=48000:duration=2.623",
+        "-ac", "2", "-c:a", "aac", "-b:a", "192k", m4a_b,
+    ])
+    pure_out = str(tmp_path / "pure_auto.m4a")
+    r = _run_cli(["join", "--input", m4a_a, m4a_b, "--out", pure_out, "--auto", "--log"])
+    assert r.returncode == 0, r.stderr + r.stdout
+    info_a = jc.ffprobe(m4a_a)
+    info_b = jc.ffprobe(m4a_b)
+    info_out = jc.ffprobe(pure_out)
+    expected_approx = info_a["duration"] + info_b["duration"] - 0.24
+    assert abs(info_out["duration"] - expected_approx) < 0.20
+    rep = json.load(open(str(tmp_path / "pure_auto.report.json"), encoding="utf-8"))
+    assert all(s.get("action") == "crossfade" and s.get("pure_audio") for s in rep["seams"])

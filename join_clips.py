@@ -1160,11 +1160,11 @@ def _clip_audio_seam_budget(rem_a, rem_b, dur_zone=0.0, orig_a=None, orig_b=None
     dur_zone = max(0.0, float(dur_zone))
     ref_len = min(rem_a, rem_b)
     if ref_len >= 12.0:
-        frac, abs_cap, r_target, r_min, max_ov = 0.18, 2.40, 0.88, 0.78, 0.30
+        frac, abs_cap, r_target, r_min, max_ov = 0.16, 1.80, 0.88, 0.80, 0.28
     elif ref_len >= 6.5:
-        frac, abs_cap, r_target, r_min, max_ov = 0.22, 2.00, 0.85, 0.75, 0.26
+        frac, abs_cap, r_target, r_min, max_ov = 0.20, 1.60, 0.86, 0.78, 0.24
     elif ref_len >= 3.2:
-        frac, abs_cap, r_target, r_min, max_ov = 0.28, 1.50, 0.81, 0.70, 0.22
+        frac, abs_cap, r_target, r_min, max_ov = 0.26, 1.40, 0.83, 0.72, 0.22
     else:
         frac, abs_cap, r_target = 0.38, 1.20, 0.74
         r_min = 0.45 if ref_len < 2.2 else 0.62
@@ -1252,12 +1252,103 @@ def build_morph_bridge_audio(auds, base, seam, zone, fps, out, tail_cap=None, wa
     return out
 
 
+def _append_anchored_stretch_side(inputs, parts, src_path, src_start, src_act, out_len,
+                                  side, out_label, fmt, total_file_dur=None):
+    """Строит ветку растяжения A ('a') или B ('b') без apad-провалов в ноль и без дубля declick_tail.
+
+    Для A сохраняет начальный 1.0x якорь у стыка с aseg[i] (0 щелчков на входе);
+    для B сохраняет конечный 1.0x якорь у стыка с aseg[i+1] (0 щелчков на выходе) и
+    использует избыток источника (+headroom) после конца растягиваемого куска, чтобы atempo
+    никогда не добивал конец нулевой тишиной.
+    """
+    src_start = max(0.0, float(src_start))
+    src_act = max(0.01, float(src_act))
+    out_len = max(0.01, float(out_len))
+    src_end = src_start + src_act
+    headroom_avail = max(0.0, (float(total_file_dur) - src_end)) if total_file_dur else 0.0
+    r_nom = src_act / out_len
+
+    # Почти 1.0x (разница < 1.2%): избегаем WSOLA atempo полностью
+    if r_nom >= 0.988 and (headroom_avail >= max(0.0, out_len - src_act) or out_len <= src_act + 0.002):
+        idx = len(inputs) // 6
+        inputs += ["-ss", "%.6f" % src_start, "-t", "%.6f" % min(out_len, src_act + headroom_avail), "-i", src_path]
+        parts.append(
+            "[%d:a]%s,apad=whole_dur=%.6f,atrim=0:%.6f,asetpts=PTS-STARTPTS[%s]"
+            % (idx, fmt, out_len, out_len, out_label)
+        )
+        return
+
+    anchor = min(0.024, src_act * 0.14, out_len * 0.14)
+    ov_anc = min(0.012, anchor * 0.50)
+
+    if side == "a" and anchor >= 0.008 and ov_anc >= 0.003:
+        body_in_start = src_start + anchor
+        body_in_dur = max(0.02, src_act - anchor)
+        body_out_dur = max(0.02, out_len - anchor)
+        need_body = body_out_dur
+        extra_hr = min(0.14, headroom_avail)
+        # Запас по r (0.045s) + реальный headroom гарантируют длину atempo >= need_body без нулей apad
+        r_body = max(0.25, min(0.995, body_in_dur / (body_out_dur + 0.045)))
+        in_dur = body_in_dur + extra_hr
+        anc_dur = anchor + ov_anc
+        i_anc = len(inputs) // 6
+        inputs += ["-ss", "%.6f" % src_start, "-t", "%.6f" % anc_dur, "-i", src_path]
+        i_body = len(inputs) // 6
+        inputs += ["-ss", "%.6f" % body_in_start, "-t", "%.6f" % in_dur, "-i", src_path]
+        parts.append(
+            "[%d:a]%s,apad=whole_dur=%.6f,atrim=0:%.6f,asetpts=PTS-STARTPTS[%s_anc]"
+            % (i_anc, fmt, anc_dur, anc_dur, out_label)
+        )
+        parts.append(
+            "[%d:a]%s,%s,apad=whole_dur=%.6f,atrim=0:%.6f,asetpts=PTS-STARTPTS[%s_body]"
+            % (i_body, fmt, _atempo_chain(r_body), need_body, need_body, out_label)
+        )
+        parts.append(
+            "[%s_anc][%s_body]acrossfade=d=%.6f:c1=qsin:c2=qsin,atrim=0:%.6f,asetpts=PTS-STARTPTS[%s]"
+            % (out_label, out_label, ov_anc, out_len, out_label)
+        )
+    elif side == "b" and anchor >= 0.008 and ov_anc >= 0.003:
+        # Для B якорь [src_end - anchor - ov_anc .. src_end] встаёт в конец ровно на [out_len - anchor - ov_anc .. out_len]
+        body_in_dur = max(0.02, src_act - anchor)
+        body_out_dur = max(0.02, out_len - anchor)
+        need_body = body_out_dur
+        extra_hr = min(0.14, anchor + headroom_avail)
+        r_body = max(0.25, min(0.995, body_in_dur / (body_out_dur + 0.045)))
+        in_dur = body_in_dur + extra_hr
+        anc_dur = anchor + ov_anc
+        i_body = len(inputs) // 6
+        inputs += ["-ss", "%.6f" % src_start, "-t", "%.6f" % in_dur, "-i", src_path]
+        i_anc = len(inputs) // 6
+        inputs += ["-ss", "%.6f" % max(0.0, src_end - anc_dur), "-t", "%.6f" % anc_dur, "-i", src_path]
+        parts.append(
+            "[%d:a]%s,%s,apad=whole_dur=%.6f,atrim=0:%.6f,asetpts=PTS-STARTPTS[%s_body]"
+            % (i_body, fmt, _atempo_chain(r_body), need_body, need_body, out_label)
+        )
+        parts.append(
+            "[%d:a]%s,apad=whole_dur=%.6f,atrim=0:%.6f,asetpts=PTS-STARTPTS[%s_anc]"
+            % (i_anc, fmt, anc_dur, anc_dur, out_label)
+        )
+        parts.append(
+            "[%s_body][%s_anc]acrossfade=d=%.6f:c1=qsin:c2=qsin,atrim=0:%.6f,asetpts=PTS-STARTPTS[%s]"
+            % (out_label, out_label, ov_anc, out_len, out_label)
+        )
+    else:
+        r_eff = max(0.25, min(0.995, src_act / (out_len + 0.040)))
+        extra_hr = min(0.14, headroom_avail)
+        idx = len(inputs) // 6
+        inputs += ["-ss", "%.6f" % src_start, "-t", "%.6f" % (src_act + extra_hr), "-i", src_path]
+        parts.append(
+            "[%d:a]%s,%s,apad=whole_dur=%.6f,atrim=0:%.6f,asetpts=PTS-STARTPTS[%s]"
+            % (idx, fmt, _atempo_chain(r_eff), out_len, out_len, out_label)
+        )
+
+
 def build_morph_stretch_audio(aud_a, seg_a_end, aud_b, seg_b_start, win_a, win_b, dur, out,
                               curve="hsin", ov_override=None):
     """Растягивает хвост A и голову B вперёд (мягкий atempo без обратного воспроизведения).
 
     Длина результата строго равна win_a + dur + win_b; начало и конец сфазированы
-    с прилегающими сольными сегментами A и B.
+    с прилегающими сольными сегментами A и B через 1.0x-якоря (без нулевых провалов и эха).
     """
     if ov_override is not None and ov_override > 0:
         ov = min(float(ov_override), win_a + dur * 0.4, win_b + dur * 0.4)
@@ -1266,33 +1357,18 @@ def build_morph_stretch_audio(aud_a, seg_a_end, aud_b, seg_b_start, win_a, win_b
     half_ext = (dur + ov) / 2.0
     out_a = win_a + half_ext
     out_b = win_b + half_ext
-    r_a = max(0.25, win_a / (out_a + 0.008))
-    r_b = max(0.25, win_b / (out_b + 0.008))
+    dur_a_file = ffprobe(aud_a).get("duration") or seg_a_end
+    dur_b_file = ffprobe(aud_b).get("duration") or (seg_b_start + win_b)
     fmt = "aresample=%d,aformat=channel_layouts=%s" % (AUDIO_RATE, AUDIO_CHANNELS)
-    declick_tail = min(0.015, win_b * 0.25, out_b * 0.25)
-    inputs = [
-        "-ss", "%.6f" % max(seg_a_end - win_a, 0.0), "-t", "%.6f" % win_a, "-i", aud_a,
-        "-ss", "%.6f" % seg_b_start, "-t", "%.6f" % win_b, "-i", aud_b,
-    ]
-    parts = [
-        "[0:a]%s,%s,apad=whole_dur=%.6f,atrim=0:%.6f,asetpts=PTS-STARTPTS[sa]"
-        % (fmt, _atempo_chain(r_a), out_a, out_a),
-    ]
-    if declick_tail >= 0.005:
-        inputs += [
-            "-ss", "%.6f" % (seg_b_start + win_b - declick_tail), "-t", "%.6f" % declick_tail, "-i", aud_b,
-        ]
-        parts.append(
-            "[1:a]%s,%s,apad=whole_dur=%.6f,atrim=0:%.6f,asetpts=PTS-STARTPTS[sb_raw]"
-            % (fmt, _atempo_chain(r_b), out_b, out_b)
-        )
-        parts.append("[2:a]%s,asetpts=PTS-STARTPTS[sb_end]" % fmt)
-        parts.append("[sb_raw][sb_end]acrossfade=d=%.6f:c1=tri:c2=tri[sb]" % declick_tail)
-    else:
-        parts.append(
-            "[1:a]%s,%s,apad=whole_dur=%.6f,atrim=0:%.6f,asetpts=PTS-STARTPTS[sb]"
-            % (fmt, _atempo_chain(r_b), out_b, out_b)
-        )
+    inputs, parts = [], []
+    _append_anchored_stretch_side(
+        inputs, parts, aud_a, max(seg_a_end - win_a, 0.0), win_a, out_a,
+        "a", "sa", fmt, total_file_dur=dur_a_file,
+    )
+    _append_anchored_stretch_side(
+        inputs, parts, aud_b, seg_b_start, win_b, out_b,
+        "b", "sb", fmt, total_file_dur=dur_b_file,
+    )
     parts.append(
         "[sa][sb]acrossfade=d=%.6f:c1=%s:c2=%s,atrim=0:%.6f[a]"
         % (ov, curve, curve, win_a + dur + win_b)
@@ -1314,8 +1390,11 @@ def build_exact_overlap_audio(aud_a, a_end, aud_b, b_start, ov, out, curve="tri"
     run(["ffmpeg", "-y", "-v", "error",
          "-ss", "%.6f" % max(a_end - ov, 0.0), "-t", "%.6f" % ov, "-i", aud_a,
          "-ss", "%.6f" % max(b_start - ov, 0.0), "-t", "%.6f" % ov, "-i", aud_b,
-         "-filter_complex", "[0:a]%s[a0];[1:a]%s[a1];[a0][a1]acrossfade=d=%.6f:c1=%s:c2=%s,atrim=0:%.6f[a]"
-         % (fmt, fmt, ov, c, c, ov),
+         "-filter_complex",
+         "[0:a]%s,apad=whole_dur=%.6f,atrim=0:%.6f,asetpts=PTS-STARTPTS[a0];"
+         "[1:a]%s,apad=whole_dur=%.6f,atrim=0:%.6f,asetpts=PTS-STARTPTS[a1];"
+         "[a0][a1]acrossfade=d=%.6f:c1=%s:c2=%s,atrim=0:%.6f[a]"
+         % (fmt, ov, ov, fmt, ov, ov, ov, c, c, ov),
          "-map", "[a]", "-c:a", "pcm_s16le", out])
     return out
 
@@ -1325,7 +1404,7 @@ def build_compensated_crossfade_audio(aud_a, a_end, aud_b, b_start, dur_ov, out,
     """Перекрёстный audio acrossfade произвольной длины без рассинхрона.
 
     Если отброшенного дубля (slack_b) хватает на dur_ov, сводит напрямую; если не хватает —
-    плавно компенсирует длину крайних окон через atempo (вперёд), сохраняя точную сумму
+    плавно компенсирует длину крайних окон через якорный atempo (вперёд), сохраняя точную сумму
     длин (win_a + win_b) равной видео-таймлайну. Возвращает (out, trim_a, trim_b, used_ov).
     """
     c = curve if curve in AUDIO_CURVES else "qsin"
@@ -1360,21 +1439,25 @@ def build_compensated_crossfade_audio(aud_a, a_end, aud_b, b_start, dur_ov, out,
     out_dur = win_a + win_b
     out_a = win_a + need * 0.5
     out_b = used_slack + win_b + need * 0.5
-    r_a = max(0.35, min(1.0, win_a / (out_a + 0.008)))
-    r_b = max(0.35, min(1.0, (used_slack + win_b) / (out_b + 0.008)))
-
+    dur_a_file = ffprobe(aud_a).get("duration") or a_end
+    dur_b_file = ffprobe(aud_b).get("duration") or (b_start + win_b)
     fmt = "aresample=%d,aformat=channel_layouts=%s" % (AUDIO_RATE, AUDIO_CHANNELS)
-    run(["ffmpeg", "-y", "-v", "error",
-         "-ss", "%.6f" % max(a_end - win_a, 0.0), "-t", "%.6f" % win_a, "-i", aud_a,
-         "-ss", "%.6f" % max(b_start - used_slack, 0.0), "-t", "%.6f" % (used_slack + win_b), "-i", aud_b,
-         "-filter_complex",
-         "[0:a]%s,%s,apad=whole_dur=%.6f,atrim=0:%.6f,asetpts=PTS-STARTPTS[sa];"
-         "[1:a]%s,%s,apad=whole_dur=%.6f,atrim=0:%.6f,asetpts=PTS-STARTPTS[sb];"
-         "[sa][sb]acrossfade=d=%.6f:c1=%s:c2=%s,atrim=0:%.6f[a]"
-         % (fmt, _atempo_chain(r_a), out_a, out_a,
-            fmt, _atempo_chain(r_b), out_b, out_b,
-            eff_ov, c, c, out_dur),
-         "-map", "[a]", "-c:a", "pcm_s16le", out])
+    inputs, parts = [], []
+    _append_anchored_stretch_side(
+        inputs, parts, aud_a, max(a_end - win_a, 0.0), win_a, out_a,
+        "a", "sa", fmt, total_file_dur=dur_a_file,
+    )
+    _append_anchored_stretch_side(
+        inputs, parts, aud_b, max(b_start - used_slack, 0.0), used_slack + win_b, out_b,
+        "b", "sb", fmt, total_file_dur=dur_b_file,
+    )
+    parts.append(
+        "[sa][sb]acrossfade=d=%.6f:c1=%s:c2=%s,atrim=0:%.6f[a]"
+        % (eff_ov, c, c, out_dur)
+    )
+    run(["ffmpeg", "-y", "-v", "error"] + inputs + [
+        "-filter_complex", ";".join(parts), "-map", "[a]", "-c:a", "pcm_s16le", out
+    ])
     return out, win_a, win_b, eff_ov
 
 
@@ -1385,8 +1468,8 @@ def detect_audio_edge_silence(wav_path, start_s, end_s, bin_ms=10):
     """Оценивает длительность тишины (в секундах) в начале и в конце участка WAV.
 
     Использует адаптивный порог относительно 75-го перцентиля активного RMS
-    отрезка, чтобы корректно ловить затухающие/пустые хвосты без зависимости от numpy.
-    Возвращает (lead_s, trail_s, active_p75).
+    отрезка, чтобы ловить пустые и по-настоящему тихие кончики (<= ~20% p75 RMS),
+    не захватывая активное затухание звука. Возвращает (lead_s, trail_s, active_p75).
     """
     import struct, wave
     span = max(0.0, float(end_s) - float(start_s))
@@ -1408,38 +1491,23 @@ def detect_audio_edge_silence(wav_path, start_s, end_s, bin_ms=10):
         return 0.0, 0.0, 0.0
     if not raw:
         return 0.0, 0.0, 0.0
-
-    step_frames = max(1, int(round(sr * (bin_ms / 1000.0))))
-    step_samples = step_frames * ch
-    if np is not None:
-        arr = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
-        n_bins = len(arr) // step_samples
-        if n_bins < 4:
-            return 0.0, 0.0, 0.0
-        blocks = arr[: n_bins * step_samples].reshape(n_bins, step_samples)
-        bins = [float(x) for x in np.sqrt(np.mean(blocks * blocks, axis=1))]
-    else:
-        vals = struct.unpack("<%dh" % (len(raw) // 2), raw)
-        n_bins = len(vals) // step_samples
-        if n_bins < 4:
-            return 0.0, 0.0, 0.0
-        bins = []
-        inv = 1.0 / (32768.0 * 32768.0 * step_samples)
-        for bi in range(n_bins):
-            off = bi * step_samples
-            chunk = vals[off : off + step_samples]
-            sq = sum(v * v for v in chunk)
-            bins.append(math.sqrt(sq * inv))
-
-    nz = sorted(x for x in bins if x > 0.0004)
-    if not nz:
+    vals = struct.unpack("<%dh" % (len(raw) // 2), raw)
+    step_frames = max(48, int(round(sr * (bin_ms / 1000.0))))
+    step_vals = step_frames * ch
+    n_bins = len(vals) // step_vals
+    if n_bins < 4:
         return 0.0, 0.0, 0.0
-    p75 = nz[min(len(nz) - 1, int(len(nz) * 0.75))]
-    if p75 < 0.004:
-        return 0.0, 0.0, p75
-
-    # Ловим как полную тишину, так и тихие затухающие кончики (до ~28% активного p75 RMS)
-    thr = max(0.004, min(0.085, p75 * 0.28))
+    scale = 32768.0 * 32768.0 * step_vals
+    bins = []
+    for k in range(n_bins):
+        seg = vals[k * step_vals:(k + 1) * step_vals]
+        bins.append(math.sqrt(sum(v * v for v in seg) / scale))
+    active = sorted(v for v in bins if v > 0.002)
+    if not active:
+        return 0.0, 0.0, 0.0
+    p75 = active[min(len(active) - 1, int(0.75 * (len(active) - 1)))]
+    # Ловим как мёртвую цифровую тишину, так и по-настоящему тихие хвосты (<= ~20% p75 RMS)
+    thr = max(0.004, min(0.060, p75 * 0.20))
     bin_s = step_frames / float(sr)
     min_active_bins = max(2, int(round(0.25 / bin_s)))
     min_run = max(2, int(round(0.04 / bin_s))) if n_bins >= 25 else 2
@@ -1470,9 +1538,9 @@ def build_silence_bridge_audio(aud_a, a_end, aud_b, b_start, dur_zone, out,
                                avail_a=0.0, avail_b=0.0, desired_ov=None):
     """Подтягивает звук через пустые и затухающие аудио-паузы на стыке БЕЗ срезки кадров видео.
 
-    Вырезает обнаруженную тишину/затухающий хвост в конце A и/или начале B и плавно
-    компенсирует окно примыкания через многоступенчатый WSOLA atempo (>= 0.42x) с
-    постоянно-мощностным нахлёстным кросс-фейдом, сохраняя длину win_a + dur_zone + win_b.
+    Вырезает обнаруженную тишину/тихий хвост в конце A и/или начале B и бережно
+    компенсирует окно примыкания через якорный WSOLA atempo с сохранением длины
+    win_a + dur_zone + win_b (без низкочастотного гула, нулевых провалов и эха).
     Возвращает (out, win_a, win_b, trim_a, trim_b) или (None, 0, 0, 0, 0).
     """
     c = curve if curve in AUDIO_CURVES else "qsin"
@@ -1487,16 +1555,17 @@ def build_silence_bridge_audio(aud_a, a_end, aud_b, b_start, dur_zone, out,
 
     def _bridge_side_limits(avail, gap):
         if avail >= 7.0:
-            cap = min(avail * 0.38, 3.20, max(0.45, avail - 0.50))
-            r_tgt, r_lo = 0.82, 0.64
+            # Для длинных/10с роликов ограничиваем окно <= 2.2с и r >= 0.78, чтобы избежать гула и WSOLA-эха
+            cap = min(avail * 0.26, 2.20, max(0.45, avail - 0.50))
+            r_tgt, r_lo = 0.87, 0.78
         elif avail >= 3.5:
-            frac = 0.58 if gap > avail * 0.28 else 0.42
-            cap = min(avail * frac, max(0.45, avail - 0.35))
-            r_tgt, r_lo = 0.78, 0.58
+            frac = 0.44 if gap > avail * 0.28 else 0.34
+            cap = min(avail * frac, 1.80, max(0.45, avail - 0.35))
+            r_tgt, r_lo = 0.83, 0.72
         else:
             cap = min(avail * 0.82, max(0.40, avail - 0.22))
-            r_tgt = 0.72
-            r_lo = 0.43 if gap > avail * 0.25 else 0.56
+            r_tgt = 0.75
+            r_lo = 0.46 if gap > avail * 0.25 else 0.60
         return cap, r_tgt, r_lo
 
     max_win_a, rt_a, rmin_a = _bridge_side_limits(avail_a, trail_a)
@@ -1505,7 +1574,7 @@ def build_silence_bridge_audio(aud_a, a_end, aud_b, b_start, dur_zone, out,
     if desired_ov is not None and desired_ov > 0:
         ov_est = max(0.05, min(0.65, float(desired_ov)))
     else:
-        ov_est = max(0.045, min(0.35, 0.04 + 0.20 * (trail_a + head_b) + 0.25 * dur_zone))
+        ov_est = max(0.05, min(0.40, 0.05 + 0.22 * (trail_a + head_b) + 0.25 * dur_zone))
     half_ext_est = (dur_zone + ov_est) * 0.5
     win_a = min(max_win_a, max(0.36, trail_a + max(0.32, (trail_a + half_ext_est) * (rt_a / max(1.0 - rt_a, 0.1)))))
     win_b = min(max_win_b, max(0.36, head_b + max(0.32, (head_b + half_ext_est) * (rt_b / max(1.0 - rt_b, 0.1)))))
@@ -1517,8 +1586,8 @@ def build_silence_bridge_audio(aud_a, a_end, aud_b, b_start, dur_zone, out,
     out_a = win_a + half_ext
     out_b = win_b + half_ext
     ov = min(ov, min(out_a, out_b) * 0.85)
-    max_trim_a = max(0.0, min(2.60, win_a - max(0.22, rmin_a * (out_a + 0.008))))
-    max_trim_b = max(0.0, min(2.60, win_b - max(0.22, rmin_b * (out_b + 0.008))))
+    max_trim_a = max(0.0, min(2.40, win_a - max(0.22, rmin_a * (out_a + 0.025))))
+    max_trim_b = max(0.0, min(2.40, win_b - max(0.22, rmin_b * (out_b + 0.025))))
 
     trim_a = min(trail_a, max_trim_a)
     trim_b = min(head_b, max_trim_b)
@@ -1527,35 +1596,20 @@ def build_silence_bridge_audio(aud_a, a_end, aud_b, b_start, dur_zone, out,
 
     act_a = max(0.18, win_a - trim_a)
     act_b = max(0.18, win_b - trim_b)
-    r_a = max(0.25, min(1.0, act_a / (out_a + 0.008)))
-    r_b = max(0.25, min(1.0, act_b / (out_b + 0.008)))
     out_dur = win_a + dur_zone + win_b
 
+    dur_a_file = ffprobe(aud_a).get("duration") or a_end
+    dur_b_file = ffprobe(aud_b).get("duration") or (b_start + win_b)
     fmt = "aresample=%d,aformat=channel_layouts=%s" % (AUDIO_RATE, AUDIO_CHANNELS)
-    declick_tail = min(0.014, act_b * 0.20, out_b * 0.20)
-    inputs = [
-        "-ss", "%.6f" % max(a_end - win_a, 0.0), "-t", "%.6f" % act_a, "-i", aud_a,
-        "-ss", "%.6f" % (b_start + trim_b), "-t", "%.6f" % act_b, "-i", aud_b,
-    ]
-    parts = [
-        "[0:a]%s,%s,apad=whole_dur=%.6f,atrim=0:%.6f,asetpts=PTS-STARTPTS[sa]"
-        % (fmt, _atempo_chain(r_a), out_a, out_a),
-    ]
-    if declick_tail >= 0.005:
-        inputs += [
-            "-ss", "%.6f" % max(b_start + win_b - declick_tail, b_start), "-t", "%.6f" % declick_tail, "-i", aud_b,
-        ]
-        parts.append(
-            "[1:a]%s,%s,apad=whole_dur=%.6f,atrim=0:%.6f,asetpts=PTS-STARTPTS[sb_raw]"
-            % (fmt, _atempo_chain(r_b), out_b, out_b)
-        )
-        parts.append("[2:a]%s,asetpts=PTS-STARTPTS[sb_end]" % fmt)
-        parts.append("[sb_raw][sb_end]acrossfade=d=%.6f:c1=tri:c2=tri[sb]" % declick_tail)
-    else:
-        parts.append(
-            "[1:a]%s,%s,apad=whole_dur=%.6f,atrim=0:%.6f,asetpts=PTS-STARTPTS[sb]"
-            % (fmt, _atempo_chain(r_b), out_b, out_b)
-        )
+    inputs, parts = [], []
+    _append_anchored_stretch_side(
+        inputs, parts, aud_a, max(a_end - win_a, 0.0), act_a, out_a,
+        "a", "sa", fmt, total_file_dur=dur_a_file,
+    )
+    _append_anchored_stretch_side(
+        inputs, parts, aud_b, b_start + trim_b, act_b, out_b,
+        "b", "sb", fmt, total_file_dur=dur_b_file,
+    )
     parts.append(
         "[sa][sb]acrossfade=d=%.6f:c1=%s:c2=%s,atrim=0:%.6f[a]"
         % (ov, c, c, out_dur)
@@ -7794,16 +7848,34 @@ def build_xfade(clips_norm, clips_aud, fps, xfade_ms, tmp, audio_crossfade=True,
                     ))
                     continue
             if eff_mode != "dip" and fallback_ov >= 0.008:
-                cf_path = os.path.join(tmp, "xf_acomp_%02d.wav" % i)
-                res_cf, ta_c, tb_c, _ = build_compensated_crossfade_audio(
-                    clips_aud[i], orig_spans[i][1], clips_aud[i + 1], orig_spans[i + 1][0],
-                    fallback_ov, cf_path, curve=curve, slack_b=0.0,
-                    avail_a=avail_a, avail_b=avail_b,
-                )
-                if res_cf:
-                    spans[i][1] -= ta_c
-                    spans[i + 1][0] += tb_c
-                    br_seams[i] = res_cf
+                if fallback_ov <= dur + 0.002 and avail_a >= fallback_ov + 0.05 and avail_b >= fallback_ov + 0.05:
+                    pad_xf = max(0.0, (dur - fallback_ov) * 0.5)
+                    extra_trim = max(0.0, pad_xf + fallback_ov - half)
+                    cf_path = os.path.join(tmp, "xf_acomp_%02d.wav" % i)
+                    fmt_xf = "aresample=%d,aformat=channel_layouts=%s" % (AUDIO_RATE, AUDIO_CHANNELS)
+                    run([
+                        "ffmpeg", "-y", "-v", "error",
+                        "-ss", "%.6f" % max(durs[i] - pad_xf - fallback_ov, 0.0), "-t", "%.6f" % fallback_ov, "-i", clips_aud[i],
+                        "-ss", "%.6f" % pad_xf, "-t", "%.6f" % fallback_ov, "-i", clips_aud[i + 1],
+                        "-filter_complex",
+                        "[0:a]%s[a0];[1:a]%s[a1];[a0][a1]acrossfade=d=%.6f:c1=%s:c2=%s,atrim=0:%.6f[a]"
+                        % (fmt_xf, fmt_xf, fallback_ov, curve, curve, fallback_ov),
+                        "-map", "[a]", "-c:a", "pcm_s16le", cf_path,
+                    ])
+                    spans[i][1] -= extra_trim
+                    spans[i + 1][0] += extra_trim
+                    br_seams[i] = cf_path
+                else:
+                    cf_path = os.path.join(tmp, "xf_acomp_%02d.wav" % i)
+                    res_cf, ta_c, tb_c, _ = build_compensated_crossfade_audio(
+                        clips_aud[i], orig_spans[i][1], clips_aud[i + 1], orig_spans[i + 1][0],
+                        fallback_ov, cf_path, curve=curve, slack_b=0.0,
+                        avail_a=avail_a, avail_b=avail_b,
+                    )
+                    if res_cf:
+                        spans[i][1] -= ta_c
+                        spans[i + 1][0] += tb_c
+                        br_seams[i] = res_cf
         asegs = []
         for i in range(n):
             st, en = spans[i]
@@ -8096,9 +8168,24 @@ def _assemble_segments_and_audio(norm, auds, frames, seams, args, fps, width, he
     """Общий конвейер сборки видео-зон и Audio Crossfade для join и smooth."""
     audio_cf = not getattr(args, "no_audio_crossfade", False)
     report["audio_crossfade"] = audio_cf
-    if args.mode in ("auto", "manual"):
-        plan_seams(seams, args, fps, here)
-        if not (getattr(args, "interactive", False) or args.mode == "manual"):
+    all_pure_audio = bool(seams) and all(s.get("pure_audio") for s in seams)
+    if all_pure_audio and args.mode == "auto":
+        for s in seams:
+            s["action"] = "crossfade"
+            s["zone"] = 0
+            s["preset"] = "crossfade_short"
+            s["preset_source"] = "audio_only"
+    elif args.mode in ("auto", "manual"):
+        non_pure = [s for s in seams if not s.get("pure_audio")]
+        if non_pure:
+            plan_seams(non_pure, args, fps, here)
+        for s in seams:
+            if s.get("pure_audio"):
+                s["action"] = "crossfade"
+                s["zone"] = 0
+                s["preset"] = "crossfade_short"
+                s["preset_source"] = "audio_only"
+        if not (getattr(args, "interactive", False) or args.mode == "manual") and non_pure:
             print_plan(seams)
     elif args.mode == "cut":
         for s in seams:
@@ -8303,7 +8390,10 @@ def _assemble_segments_and_audio(norm, auds, frames, seams, args, fps, width, he
         vid = None
     report["seams"] = seams
 
-    base = [(keep[i][0] / float(fps), keep[i][1] / float(fps)) for i in range(len(norm))]
+    if all_pure_audio:
+        base = [(0.0, float(ffprobe(auds[i]).get("duration") or (keep[i][1] / float(fps)))) for i in range(len(norm))]
+    else:
+        base = [(keep[i][0] / float(fps), keep[i][1] / float(fps)) for i in range(len(norm))]
     spans = []
     for i in range(len(norm)):
         s0, e0 = base[i]
@@ -8467,6 +8557,34 @@ def _assemble_segments_and_audio(norm, auds, frames, seams, args, fps, width, he
             seam_fade_s[i] = 0.0
             s["audio"] = "hard_cut"
             s["audio_detail"] = {"mode": "cut", "ms": 0, "curve": None, "source": s.get("audio_source", "auto")}
+        elif eff_mode == "crossfade" and s.get("pure_audio"):
+            ms = eff_ms if eff_ms is not None else 240
+            use_curve = eff_curve if eff_curve in AUDIO_CURVES else "qsin"
+            avail_a = spans[i][1] - spans[i][0]
+            avail_b = spans[i + 1][1] - spans[i + 1][0]
+            ov_pa = min(max(0.0, ms / 1000.0), max(0.0, avail_a * 0.40), max(0.0, avail_b * 0.40))
+            if ov_pa >= 0.012:
+                spans[i][1] -= ov_pa
+                spans[i + 1][0] += ov_pa
+                pa_path = os.path.join(tmp, "apa_%02d.wav" % i)
+                fmt_pa = "aresample=%d,aformat=channel_layouts=%s" % (AUDIO_RATE, AUDIO_CHANNELS)
+                run([
+                    "ffmpeg", "-y", "-v", "error",
+                    "-ss", "%.6f" % max(orig_spans[i][1] - ov_pa, 0.0), "-t", "%.6f" % ov_pa, "-i", auds[i],
+                    "-ss", "%.6f" % orig_spans[i + 1][0], "-t", "%.6f" % ov_pa, "-i", auds[i + 1],
+                    "-filter_complex",
+                    "[0:a]%s,apad=whole_dur=%.6f,atrim=0:%.6f,asetpts=PTS-STARTPTS[a0];"
+                    "[1:a]%s,apad=whole_dur=%.6f,atrim=0:%.6f,asetpts=PTS-STARTPTS[a1];"
+                    "[a0][a1]acrossfade=d=%.6f:c1=%s:c2=%s,atrim=0:%.6f[a]"
+                    % (fmt_pa, ov_pa, ov_pa, fmt_pa, ov_pa, ov_pa, ov_pa, use_curve, use_curve, ov_pa),
+                    "-map", "[a]", "-c:a", "pcm_s16le", pa_path,
+                ])
+                comp_ov[i] = pa_path
+                s["audio"] = "crossfade"
+            else:
+                seam_fade_s[i] = 0.0
+                s["audio"] = "hard_cut"
+            s["audio_detail"] = {"mode": "crossfade", "ms": int(round(ov_pa * 1000)), "curve": use_curve, "source": s.get("audio_source", "auto")}
         elif eff_mode == "crossfade":
             ms = eff_ms if eff_ms is not None else 120
             use_curve = eff_curve if eff_curve in AUDIO_CURVES else "qsin"
@@ -8521,6 +8639,36 @@ def _assemble_segments_and_audio(norm, auds, frames, seams, args, fps, width, he
                 seam_fade_curve[i] = eff_curve if eff_curve in AUDIO_CURVES else "hsin"
                 s["audio"] = "declick_crossfade"
             s["audio_detail"] = {"mode": "auto", "ms": int(round(ov * 1000)) if i in exact_ov else DEFAULT_HARD_CUT_DECLICK_MS, "curve": seam_fade_curve[i] if i not in exact_ov else use_curve, "source": s.get("audio_source", "auto")}
+        elif s.get("pure_audio"):
+            avail_a = spans[i][1] - spans[i][0]
+            avail_b = spans[i + 1][1] - spans[i + 1][0]
+            req_ov = (eff_ms / 1000.0) if (eff_ms is not None and eff_ms > 0) else 0.24
+            ov_pa = min(req_ov, max(0.0, avail_a * 0.40), max(0.0, avail_b * 0.40))
+            use_curve = eff_curve if eff_curve in AUDIO_CURVES else "qsin"
+            if ov_pa >= 0.012:
+                spans[i][1] -= ov_pa
+                spans[i + 1][0] += ov_pa
+                pa_path = os.path.join(tmp, "apa_%02d.wav" % i)
+                fmt_pa = "aresample=%d,aformat=channel_layouts=%s" % (AUDIO_RATE, AUDIO_CHANNELS)
+                run([
+                    "ffmpeg", "-y", "-v", "error",
+                    "-ss", "%.6f" % max(orig_spans[i][1] - ov_pa, 0.0),
+                    "-t", "%.6f" % ov_pa, "-i", auds[i],
+                    "-ss", "%.6f" % orig_spans[i + 1][0], "-t", "%.6f" % ov_pa, "-i", auds[i + 1],
+                    "-filter_complex",
+                    "[0:a]%s,apad=whole_dur=%.6f,atrim=0:%.6f,asetpts=PTS-STARTPTS[a0];"
+                    "[1:a]%s,apad=whole_dur=%.6f,atrim=0:%.6f,asetpts=PTS-STARTPTS[a1];"
+                    "[a0][a1]acrossfade=d=%.6f:c1=%s:c2=%s,atrim=0:%.6f[a]"
+                    % (fmt_pa, ov_pa, ov_pa, fmt_pa, ov_pa, ov_pa, ov_pa, use_curve, use_curve, ov_pa),
+                    "-map", "[a]", "-c:a", "pcm_s16le", pa_path,
+                ])
+                comp_ov[i] = pa_path
+                s["audio"] = "crossfade"
+                s["audio_detail"] = {"mode": "crossfade", "ms": int(round(ov_pa * 1000)), "curve": use_curve, "source": s.get("audio_source", "auto")}
+            else:
+                seam_fade_s[i] = 0.0
+                s["audio"] = "hard_cut"
+                s["audio_detail"] = {"mode": "cut", "ms": 0, "curve": None, "source": s.get("audio_source", "auto")}
         else:
             ms = dip_ms if dip_ms_explicit else DEFAULT_HARD_CUT_DECLICK_MS
             seam_fade_s[i] = max(0.0, ms / 1000.0)
@@ -9360,7 +9508,8 @@ def join(args):
                               "ssim": None, "zncc": None, "dluma": None,
                               "shift_dx": 0, "shift_dy": 0, "intra_mae": None,
                               "intra_ssim": None, "jump_ratio": None, "ssim_drop": None,
-                              "zone": 0, "action": "hard_cut", "class": "different"})
+                              "zone": 0, "action": "crossfade", "class": "different",
+                              "pure_audio": True})
                 continue
             if audio_only and clip_src_meta:
                 src_fps_a, rng_a, nf_src_a = clip_src_meta[i]
